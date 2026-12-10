@@ -19,6 +19,7 @@ pub struct Config {
     pub resize_edges: bool,
     pub font_size: f32,
     pub padding: f32,
+    pub theme: String,
     pub view_mode: String,
     pub icon_item_width: f32,
     pub show_folder_size: bool,
@@ -51,6 +52,7 @@ impl Default for Config {
             resize_edges: true,
             font_size: 13.0,
             padding: 8.0,
+            theme: "light".into(),
             view_mode: "list".into(),
             icon_item_width: 82.0,
             show_folder_size: false,
@@ -116,6 +118,7 @@ impl Config {
              resize_edges = {}\n\
              font_size = {}\n\
              padding = {}\n\
+             theme = \"{}\"\n\
              view_mode = \"{}\"\n\
              icon_item_width = {}\n\
              show_folder_size = {}\n\
@@ -136,6 +139,7 @@ impl Config {
             self.resize_edges,
             self.font_size_px(),
             self.padding,
+            esc(&self.theme),
             esc(&self.view_mode),
             self.icon_item_width,
             self.show_folder_size,
@@ -195,6 +199,7 @@ pub fn parse(text: &str) -> Config {
             "resize_edges" => cfg.resize_edges = flag(&value, cfg.resize_edges),
             "font_size" => cfg.font_size = num(&value, cfg.font_size, 10.0, 24.0).round(),
             "padding" => cfg.padding = num(&value, cfg.padding, 1.0, 24.0),
+            "theme" => cfg.theme = value,
             "view_mode" => cfg.view_mode = value,
             "icon_item_width" => cfg.icon_item_width = num(&value, cfg.icon_item_width, 48.0, 200.0),
             "show_folder_size" => cfg.show_folder_size = flag(&value, cfg.show_folder_size),
@@ -213,6 +218,9 @@ pub fn parse(text: &str) -> Config {
     if cfg.title.trim().is_empty() { cfg.title = Config::default().title; }
     if !matches!(cfg.z_order.as_str(), "topmost" | "normal" | "bottom") {
         cfg.z_order = Config::default().z_order;
+    }
+    if !matches!(cfg.theme.as_str(), "light" | "dark") {
+        cfg.theme = Config::default().theme;
     }
     if !matches!(cfg.view_mode.as_str(), "list" | "icons") {
         cfg.view_mode = Config::default().view_mode;

@@ -492,6 +492,260 @@ pub fn clipboard_files() -> Vec<String> {
     out
 }
 
+/// 生成不重名的截图文件名（`截图_YYYYMMDD_HHMMSS.png`，同秒冲突时追加 `_1`、`_2`...）。
+fn next_clipboard_image_name(dir: &Path) -> (String, std::path::PathBuf) {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut st) };
+    let stem = format!(
+        "截图_{:04}{:02}{:02}_{:02}{:02}{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    );
+    let mut idx = 0u32;
+    loop {
+        let name = if idx == 0 { format!("{stem}.png") } else { format!("{stem}_{idx}.png") };
+        let path = dir.join(&name);
+        if !path.exists() {
+            return (name, path);
+        }
+        idx += 1;
+    }
+}
+
+/// 读取剪贴板指定格式的原始字节（拷贝到 Vec 后立即解锁并关闭剪贴板）。
+fn read_clipboard_bytes(fmt: u32) -> Option<Vec<u8>> {
+    unsafe {
+        if IsClipboardFormatAvailable(fmt) == 0 {
+            return None;
+        }
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let mut out = None;
+        let h = GetClipboardData(fmt);
+        if !h.is_null() {
+            let ptr = GlobalLock(h) as *const u8;
+            let size = windows_sys::Win32::System::Memory::GlobalSize(h);
+            if !ptr.is_null() && size > 0 {
+                out = Some(std::slice::from_raw_parts(ptr, size).to_vec());
+            }
+            if !ptr.is_null() {
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
+/// 将 top-down 32bpp BGRA 像素缓冲区通过系统自带 `gdiplus.dll` 保存为压缩 PNG。
+fn save_bgra_png_gdiplus(w: u32, h: u32, bgra: &[u8], dest: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    #[repr(C)]
+    struct GdiplusStartupInput {
+        version: u32,
+        debug_event_callback: *const c_void,
+        suppress_background_thread: i32,
+        suppress_external_codecs: i32,
+    }
+
+    type FnStartup = unsafe extern "system" fn(*mut usize, *const GdiplusStartupInput, *mut c_void) -> i32;
+    type FnShutdown = unsafe extern "system" fn(usize);
+    type FnCreateBitmap = unsafe extern "system" fn(i32, i32, i32, i32, *const u8, *mut *mut c_void) -> i32;
+    type FnSaveFile = unsafe extern "system" fn(*mut c_void, *const u16, *const GUID, *const c_void) -> i32;
+    type FnDispose = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x26200A;
+    const PNG_CLSID: GUID = GUID {
+        data1: 0x557cf406,
+        data2: 0x1a04,
+        data3: 0x11d3,
+        data4: [0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e],
+    };
+
+    unsafe {
+        let dll = LoadLibraryW(wide("gdiplus.dll").as_ptr());
+        if dll.is_null() {
+            return Err("无法加载 gdiplus.dll".into());
+        }
+        let load_fn = |name: &[u8]| -> Option<*const c_void> {
+            let p = GetProcAddress(dll, name.as_ptr());
+            p.map(|f| f as *const c_void)
+        };
+        let (Some(p_start), Some(p_stop), Some(p_create), Some(p_save), Some(p_dispose)) = (
+            load_fn(b"GdiplusStartup\0"),
+            load_fn(b"GdiplusShutdown\0"),
+            load_fn(b"GdipCreateBitmapFromScan0\0"),
+            load_fn(b"GdipSaveImageToFile\0"),
+            load_fn(b"GdipDisposeImage\0"),
+        ) else {
+            FreeLibrary(dll);
+            return Err("gdiplus.dll 缺少导出函数".into());
+        };
+
+        let startup: FnStartup = std::mem::transmute(p_start);
+        let shutdown: FnShutdown = std::mem::transmute(p_stop);
+        let create_bitmap: FnCreateBitmap = std::mem::transmute(p_create);
+        let save_file: FnSaveFile = std::mem::transmute(p_save);
+        let dispose: FnDispose = std::mem::transmute(p_dispose);
+
+        let mut token = 0usize;
+        let input = GdiplusStartupInput {
+            version: 1,
+            debug_event_callback: std::ptr::null(),
+            suppress_background_thread: 0,
+            suppress_external_codecs: 0,
+        };
+        if startup(&mut token, &input, std::ptr::null_mut()) != 0 {
+            FreeLibrary(dll);
+            return Err("GdiplusStartup 失败".into());
+        }
+
+        let mut bmp: *mut c_void = std::ptr::null_mut();
+        let stride = (w * 4) as i32;
+        let st1 = create_bitmap(w as i32, h as i32, stride, PIXEL_FORMAT_32BPP_ARGB, bgra.as_ptr(), &mut bmp);
+        let res = if st1 == 0 && !bmp.is_null() {
+            let wpath = wide(&dest.to_string_lossy());
+            let st2 = save_file(bmp, wpath.as_ptr(), &PNG_CLSID, std::ptr::null());
+            dispose(bmp);
+            if st2 == 0 { Ok(()) } else { Err(format!("GdipSaveImageToFile 失败 ({st2})")) }
+        } else {
+            Err(format!("GdipCreateBitmapFromScan0 失败 ({st1})"))
+        };
+
+        shutdown(token);
+        FreeLibrary(dll);
+        res
+    }
+}
+
+/// 把剪贴板里的 DIB/DIBV5 字节解码为 top-down 32bpp BGRA 像素缓冲区。
+fn decode_dib_to_bgra(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CBM_INIT, CreateDIBitmap, DIB_RGB_COLORS,
+        DeleteObject, GetDC, GetDIBits, ReleaseDC,
+    };
+    const BI_BITFIELDS: u32 = 3;
+
+    if dib.len() < std::mem::size_of::<BITMAPINFOHEADER>() {
+        return None;
+    }
+    let bi_size = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
+    if bi_size < 40 || bi_size > dib.len() {
+        return None;
+    }
+    let width = i32::from_le_bytes(dib[4..8].try_into().ok()?);
+    let height = i32::from_le_bytes(dib[8..12].try_into().ok()?);
+    let bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+    let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?) as usize;
+
+    let w = width.unsigned_abs();
+    let h = height.unsigned_abs();
+    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        return None;
+    }
+
+    let palette_bytes = if clr_used > 0 {
+        clr_used * 4
+    } else if bit_count <= 8 {
+        (1usize << bit_count) * 4
+    } else if bi_size == 40 && compression == BI_BITFIELDS {
+        12
+    } else {
+        0
+    };
+    let bits_offset = bi_size.checked_add(palette_bytes)?;
+    if bits_offset >= dib.len() {
+        return None;
+    }
+
+    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    unsafe {
+        let hdc = GetDC(std::ptr::null_mut());
+        if hdc.is_null() {
+            return None;
+        }
+        let hbmp = CreateDIBitmap(
+            hdc,
+            dib.as_ptr() as *const BITMAPINFOHEADER,
+            CBM_INIT as u32,
+            dib.as_ptr().add(bits_offset) as *const _,
+            dib.as_ptr() as *const BITMAPINFO,
+            DIB_RGB_COLORS,
+        );
+        let ok = if !hbmp.is_null() {
+            let mut dst_bmi: BITMAPINFO = std::mem::zeroed();
+            dst_bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            dst_bmi.bmiHeader.biWidth = w as i32;
+            dst_bmi.bmiHeader.biHeight = -(h as i32); // negative = top-down
+            dst_bmi.bmiHeader.biPlanes = 1;
+            dst_bmi.bmiHeader.biBitCount = 32;
+            dst_bmi.bmiHeader.biCompression = BI_RGB;
+            let got = GetDIBits(
+                hdc,
+                hbmp,
+                0,
+                h,
+                out.as_mut_ptr() as *mut _,
+                &mut dst_bmi,
+                DIB_RGB_COLORS,
+            );
+            DeleteObject(hbmp);
+            got != 0
+        } else {
+            false
+        };
+        ReleaseDC(std::ptr::null_mut(), hdc);
+        if !ok {
+            return None;
+        }
+    }
+
+    // 24 位图或某些浏览器写入的 32 位图 alpha 全为 0，若直接按 ARGB 保存会变成全透明。
+    if bit_count < 32 || out.chunks_exact(4).all(|px| px[3] == 0) {
+        for px in out.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+    }
+    Some((w, h, out))
+}
+
+/// 从剪贴板读取截图软件/浏览器复制的图片并保存为 PNG 到指定目录。
+/// 优先使用原生 `"PNG"` 格式（保留透明通道与无损原图），其次回退到 `CF_DIBV5` / `CF_DIB`。
+pub fn clipboard_save_image(dir: &Path) -> Result<Option<String>, String> {
+    use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
+    const CF_DIB: u32 = 8;
+    const CF_DIBV5: u32 = 17;
+
+    let (name, dest) = next_clipboard_image_name(dir);
+
+    let fmt_png = unsafe { RegisterClipboardFormatW(wide("PNG").as_ptr()) };
+    if fmt_png != 0 {
+        if let Some(png_bytes) = read_clipboard_bytes(fmt_png) {
+            if png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                std::fs::write(&dest, &png_bytes).map_err(|e| e.to_string())?;
+                return Ok(Some(name));
+            }
+        }
+    }
+
+    let dib = read_clipboard_bytes(CF_DIBV5)
+        .or_else(|| read_clipboard_bytes(CF_DIB));
+    let Some(dib_bytes) = dib else {
+        return Ok(None);
+    };
+    let Some((w, h, bgra)) = decode_dib_to_bgra(&dib_bytes) else {
+        return Err("无法解析剪贴板图片格式".into());
+    };
+    save_bgra_png_gdiplus(w, h, &bgra, &dest)?;
+    Ok(Some(name))
+}
+
 /// 复制文本路径（Ctrl+Shift+C），每行一个。
 
 

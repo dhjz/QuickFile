@@ -28,6 +28,15 @@ const C_CARD: Color = Color { r: 250.0 / 255.0, g: 247.0 / 255.0, b: 240.0 / 255
 const C_LINE: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.378 };
 const C_SHADOW: Color = Color { r: 18.0 / 255.0, g: 40.0 / 255.0, b: 36.0 / 255.0, a: 0.108 };
 
+// 深色配色
+const D_PLACE: Color = Color { r: 0.68, g: 0.72, b: 0.78, a: 0.95 };
+const D_TEXT: Color = Color { r: 0.95, g: 0.95, b: 0.97, a: 0.96 };
+const D_COND: Color = Color { r: 0.80, g: 0.84, b: 0.90, a: 0.95 };
+const D_NOTE: Color = Color { r: 0.65, g: 0.68, b: 0.74, a: 0.92 };
+const D_CARD: Color = Color { r: 26.0 / 255.0, g: 26.0 / 255.0, b: 32.0 / 255.0, a: 0.74 };
+const D_LINE: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.14 };
+const D_SHADOW: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.24 };
+
 pub struct WeatherApp {
     cfg: WeatherConfig,
     cache: Cache,
@@ -195,6 +204,13 @@ fn draw(
     let card = Rect::new(SHADOW_PAD, SHADOW_PAD, cw, ch);
     let inner_right = card.x + cw - PAD_X;
 
+    let dark = cfg.theme == "dark";
+    let (c_place, c_text, c_cond, c_note, c_card, c_line, c_shadow) = if dark {
+        (D_PLACE, D_TEXT, D_COND, D_NOTE, D_CARD, D_LINE, D_SHADOW)
+    } else {
+        (C_PLACE, C_BLACK, C_COND, C_NOTE, C_CARD, C_LINE, C_SHADOW)
+    };
+
     for i in (1..=6).rev() {
         let spread = i as f32 * 4.0;
         p.rounded(
@@ -205,10 +221,10 @@ fn draw(
                 card.h + spread * 2.0,
             ),
             14.0 + spread,
-            C_SHADOW.alpha(0.108 * (1.0 - i as f32 / 7.0) / 3.0),
+            c_shadow.alpha(c_shadow.a * (1.0 - i as f32 / 7.0) / 3.0),
         );
     }
-    p.rounded(card, 14.0, C_CARD);
+    p.rounded(card, 14.0, c_card);
 
     let f_place = Font::ui(12.0).weight(FontWeight::SEMIBOLD);
     let f_label = Font::ui(11.0).weight(FontWeight::LIGHT);
@@ -222,7 +238,7 @@ fn draw(
     let mut y = card.y + PAD_TOP;
 
     let place_name = main.map(|pl| pl.name.as_str()).unwrap_or("未知城市");
-    p.text(f_place, (card.x + PAD_X, y), place_name, C_PLACE);
+    p.text(f_place, (card.x + PAD_X, y), place_name, c_place);
     y += TOP_ROW_H + TOP_GAP;
 
     let (code, temp, lo, hi) = report.map(today_now).unwrap_or((None, None, None, None));
@@ -260,32 +276,32 @@ fn draw(
             .max(p.measure(f_text, &temps[i]));
     }
     if ndays == 0 && error_note {
-        p.text(f_text, (card.x + PAD_X, y + 2.0), "暂时连不上天气服务", C_NOTE);
+        p.text(f_text, (card.x + PAD_X, y + 2.0), "暂时连不上天气服务", c_note);
     }
     let mut dx = card.x + PAD_X;
     for i in 0..ndays {
         let cx = dx + widths[i] / 2.0;
-        text_center(p, f_label, labels[i], cx, y, C_BLACK);
-        text_center(p, f_cond, &conds[i], cx, y + 16.0, C_COND);
-        text_center(p, f_text, &temps[i], cx, y + 34.0, C_BLACK);
+        text_center(p, f_label, labels[i], cx, y, c_text);
+        text_center(p, f_cond, &conds[i], cx, y + 16.0, c_cond);
+        text_center(p, f_text, &temps[i], cx, y + 34.0, c_text);
         dx += widths[i] + DAY_GAP;
     }
     y += DAY_H;
 
     y += 5.0;
-    p.line((card.x + PAD_X, y), (inner_right, y), 1.0, C_LINE);
+    p.line((card.x + PAD_X, y), (inner_right, y), 1.0, c_line);
     y += 1.0 + 5.0;
     if cfg.show_clock {
-        p.text(f_clock, (card.x + PAD_X, y), clock_seconds(now, tz), C_BLACK);
+        p.text(f_clock, (card.x + PAD_X, y), clock_seconds(now, tz), c_text);
     }
     if let Some(sun) = sun_text {
-        text_right(p, f_text, sun, inner_right, y + 2.0, C_BLACK);
+        text_right(p, f_text, sun, inner_right, y + 2.0, c_text);
     }
     y += SUN_H;
 
     if cfg.places.len() > 1 {
         y += 7.0;
-        p.line((card.x + PAD_X, y), (inner_right, y), 1.0, C_LINE);
+        p.line((card.x + PAD_X, y), (inner_right, y), 1.0, c_line);
         y += 1.0 + 6.0;
         for pl in &cfg.places[1..] {
             let r = cache.reports.get(&city_key(pl));
@@ -294,9 +310,9 @@ fn draw(
             let cond = c.map(weather_name).unwrap_or("—");
             let temp = t.map(|v| format!("{}°", v.round() as i32)).unwrap_or_else(|| "—".into());
             let tw = p.measure(f_text, &temp).max(32.0);
-            p.text(f_text, (card.x + PAD_X, y), &pl.name, C_BLACK);
-            text_right(p, f_cond, cond, inner_right - tw - 8.0, y, C_COND);
-            text_right(p, f_text, &temp, inner_right, y, C_BLACK);
+            p.text(f_text, (card.x + PAD_X, y), &pl.name, c_text);
+            text_right(p, f_cond, cond, inner_right - tw - 8.0, y, c_cond);
+            text_right(p, f_text, &temp, inner_right, y, c_text);
             y += ROW_H + 3.0;
         }
     }

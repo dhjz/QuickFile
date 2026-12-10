@@ -39,6 +39,8 @@ pub struct Settings {
     pub window_visible: bool,
     /// 文件显示模式（list / icons），界面切换后记住，下次打开沿用。
     pub view_mode: String,
+    /// 外观主题（light / dark），界面切换后记住。
+    pub theme: String,
     /// 底部文件暂存区（仅存路径快链，不复制文件本身）。
     pub staging: Vec<String>,
 }

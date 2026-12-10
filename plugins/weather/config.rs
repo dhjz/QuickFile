@@ -17,6 +17,7 @@ pub struct Place {
 #[derive(Debug, Clone)]
 pub struct WeatherConfig {
     pub enabled: bool,
+    pub theme: String,
     pub title: String,
     pub places: Vec<Place>,
     pub cache_minutes: f64,
@@ -31,6 +32,7 @@ impl Default for WeatherConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            theme: "light".into(),
             title: "Weather".into(),
             places: vec![
                 Place { name: "渝北".into(), lat: 29.72365, lon: 106.62382 },
@@ -134,6 +136,7 @@ pub fn parse(text: &str) -> WeatherConfig {
         let (key, value) = (key.trim(), value.trim());
         match key {
             "enabled" => cfg.enabled = flag(value, cfg.enabled),
+            "theme" => cfg.theme = unquote(value),
             "title" => cfg.title = unquote(value),
             "places" => {
                 names = value
@@ -189,6 +192,9 @@ pub fn parse(text: &str) -> WeatherConfig {
             }
             _ => {}
         }
+    }
+    if !matches!(cfg.theme.as_str(), "light" | "dark") {
+        cfg.theme = WeatherConfig::default().theme;
     }
     if cfg.title.trim().is_empty() {
         cfg.title = WeatherConfig::default().title;

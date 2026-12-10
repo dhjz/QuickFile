@@ -100,13 +100,30 @@ enum ViewMode {
 }
 
 /// 面板内容比普通窗口密，采用整数像素字号与 1.0 缩放，保证字体边缘锐利。
-fn base_theme(font_size: u32) -> Theme {
-    Theme::light().with_font_size(font_size)
+fn base_theme(font_size: u32, dark: bool) -> Theme {
+    if !dark {
+        return Theme::light().with_font_size(font_size);
+    }
+    let mut t = Theme::dark().with_font_size(font_size);
+    t.background = Color::hex(0x131317);
+    t.surface = Color::hex(0x1e1e24);
+    t.muted = Color::hex(0x282832);
+    t.border = Color::hex(0x3e3e4c);
+    t.border_strong = Color::hex(0x525264);
+    t.foreground = Color::hex(0xf2f2f7);
+    t.muted_foreground = Color::hex(0x9a9aa6);
+    t.secondary = Color::hex(0x2c2c36);
+    t.secondary_foreground = Color::hex(0xe5e5ea);
+    t.accent = Color::hex(0x3a86ff);
+    t.accent_hover = Color::hex(0x5296ff);
+    t.accent_active = Color::hex(0x2b6fe0);
+    t.shadow = Color { r: 0.45, g: 0.62, b: 1.0, a: 0.14 };
+    t
 }
 
 /// 右键菜单主题：固定 12px 字体，并调小行高与间距。
-fn menu_theme() -> Theme {
-    let mut t = Theme::light().with_font_size(12);
+fn menu_theme(dark: bool) -> Theme {
+    let mut t = base_theme(12, dark);
     t.row_height = 22.0;
     t.spacing = 4.0;
     t
@@ -293,8 +310,11 @@ fn run_command(cmdline: &str) {
 
 impl FilesApp {
     pub fn new(cfg: Config) -> Self {
-        let settings = Settings::load();
-        // 显示模式以 config.json 里记住的为准；config.toml 只提供首次默认值。
+        let mut settings = Settings::load();
+        // 显示模式 / 主题以 config.json 里记住的为准；config.toml 只提供首次默认值。
+        if !matches!(settings.theme.as_str(), "light" | "dark") {
+            settings.theme = cfg.theme.clone();
+        }
         let view_mode = if settings.view_mode == "icons" { ViewMode::Icons } else { ViewMode::List };
         let init_status = format!("{} 显示/隐藏；文件夹列表右键可管理", hint(&cfg.hotkey_toggle));
         #[cfg(windows)]
@@ -362,28 +382,34 @@ impl FilesApp {
     }
 
     pub fn shared_options(cfg: &Config) -> Options {
+        let dark = cfg.theme == "dark";
         Options::new(&cfg.title)
-            .appearance(Appearance::Light)
+            .appearance(if dark { Appearance::Dark } else { Appearance::Light })
             .icon(icon())
             .app_id("QuickFile")
-            .theme(base_theme(cfg.font_size_px()))
+            .theme(base_theme(cfg.font_size_px(), dark))
             .text_scale(TextScale::Fixed(1.0))
     }
 
+    fn is_dark(&self) -> bool {
+        self.settings.theme == "dark"
+    }
+
     fn window_options(&self) -> Options {
+        let dark = self.is_dark();
         let mut options = Options::new(&self.cfg.title)
             .size(self.cfg.width, self.cfg.height)
             .min_size(self.cfg.min_width, self.cfg.min_height)
             .decorations(false)
             .always_on_top(self.cfg.topmost())
-            .appearance(Appearance::Light)
+            .appearance(if dark { Appearance::Dark } else { Appearance::Light })
             .icon(icon())
             .app_id("QuickFile");
         if let Some((x, y)) = self.settings.window_pos {
             options = options.position(x, y);
         }
         options
-            .theme(base_theme(self.cfg.font_size_px()))
+            .theme(base_theme(self.cfg.font_size_px(), dark))
             .text_scale(TextScale::Fixed(1.0))
     }
 
@@ -717,11 +743,26 @@ impl FilesApp {
                 }
                 MenuAction::Paste => {
                     let clip = win::clipboard_files();
-                    if clip.is_empty() {
-                        self.set_status("剪贴板里没有可粘贴的文件");
-                    } else {
+                    if !clip.is_empty() {
                         let paths: Vec<PathBuf> = clip.into_iter().map(PathBuf::from).collect();
                         self.start_import(self.active_folder, paths);
+                    } else if let Some(folder) = self.settings.folders.get(self.active_folder) {
+                        let into = PathBuf::from(&folder.current);
+                        let alias = folder.alias.clone();
+                        match win::clipboard_save_image(&into) {
+                            Ok(Some(name)) => {
+                                self.set_status(format!("已粘贴图片到 {alias}: {name}"));
+                                self.refresh_one(self.active_folder);
+                            }
+                            Ok(None) => {
+                                self.set_status("剪贴板里没有可粘贴的文件或图片");
+                            }
+                            Err(e) => {
+                                self.set_status(format!("粘贴图片失败: {e}"));
+                            }
+                        }
+                    } else {
+                        self.set_status("剪贴板里没有可粘贴的文件或图片");
                     }
                 }
                 MenuAction::Recycle => {
@@ -939,7 +980,8 @@ impl FilesApp {
 
         ui.scroll().fill().gap(8.0).children(|ui| {
             if self.show_settings {
-                ui.with_theme(base_theme(13), |ui| {
+                let dark = self.is_dark();
+                ui.with_theme(base_theme(13, dark), |ui| {
                     self.settings_panel(ui);
                 });
             }
@@ -1303,7 +1345,8 @@ impl FilesApp {
             let show_npp = first_is_file && !self.cfg.notepadpp.trim().is_empty();
             let show_bz = first_is_archive && !self.cfg.bandizip.trim().is_empty();
             let mut picked: Option<MenuAction> = None;
-            ui.with_theme(menu_theme(), |ui| {
+            let dark = self.is_dark();
+        ui.with_theme(menu_theme(dark), |ui| {
                 ui.context_menu(&table.response()).children(|ui| {
                     if ui.menu_item("打开").icon(IconName::ExternalLink).clicked() {
                         picked = Some(MenuAction::Open);
@@ -1428,19 +1471,23 @@ impl FilesApp {
                 } else {
                     format!("{}\n{}\n修改时间：{}\n大小：{}", e.name, full, fmt_mtime(e.modified), format_size(e.size))
                 };
-                let (_, resp) = ui.container(cpui::Style::column()
-                        .w(item_width).p(3).gap(3).items_center()
-                        .when(selected, |s| s.bg(cpui::Color::hex(0xdbeafe))))
-                    .children_with_response(|ui| {
-                        if let Some(bmp) = item_icons.get(idx).and_then(|o| o.as_ref()) {
-                            ui.image(bmp).w(28).h(28).tooltip(&tip);
-                        } else {
-                            ui.icon(icon_of(e)).size(28).text_color(if e.is_dir {
-                                Color::hex(0x2563eb)
-                            } else {
-                                Color::hex(0x6b7280)
-                            }).tooltip(&tip);
-                        }
+        let dark = self.is_dark();
+        let sel_bg = if dark { Color::hex(0x253654) } else { Color::hex(0xdbeafe) };
+        let dir_col = if dark { Color::hex(0x60a5fa) } else { Color::hex(0x2563eb) };
+        let file_col = if dark { Color::hex(0x9ca3af) } else { Color::hex(0x6b7280) };
+        let (_, resp) = ui.container(cpui::Style::column()
+                .w(item_width).p(3).gap(3).items_center()
+                .when(selected, |s| s.bg(sel_bg)))
+            .children_with_response(|ui| {
+                if let Some(bmp) = item_icons.get(idx).and_then(|o| o.as_ref()) {
+                    ui.image(bmp).w(28).h(28).tooltip(&tip);
+                } else {
+                    ui.icon(icon_of(e)).size(28).text_color(if e.is_dir {
+                        dir_col
+                    } else {
+                        file_col
+                    }).tooltip(&tip);
+                }
                         // 文件名居中：给定宽度 + 居中对齐 + 最多 2 行，长文件名省略；随字体大小设置实时缩放。
                         ui.text(&e.name).text_size(title_px).text_align(Align::Center)
                             .line_clamp(2).w(Sizing::Fixed(item_width - 6.0)).tooltip(&tip);
@@ -1519,7 +1566,8 @@ impl FilesApp {
         let custom: Vec<(usize, String)> = self.cfg.menu.iter().enumerate()
             .map(|(idx, cmd)| (idx, cmd.label.clone())).collect();
         if let Some(target) = self.icon_menu_target {
-        ui.with_theme(menu_theme(), |ui| {
+        let dark = self.is_dark();
+        ui.with_theme(menu_theme(dark), |ui| {
             ui.context_menu(&target).children(|ui| {
                 if ui.menu_item("打开").icon(IconName::ExternalLink).clicked() { action = Some(MenuAction::Open); }
                 if ui.menu_item("打开文件位置").icon(IconName::FolderOpen).clicked() { action = Some(MenuAction::OpenLocation); }
@@ -1650,11 +1698,15 @@ impl FilesApp {
                         let full = e.path.to_string_lossy();
                         let tip = format!("{}\n{}", e.name, full);
                         let show_close = self.staging_hover == Some(idx);
+                        let dark = self.is_dark();
+                        let sel_bg = if dark { Color::hex(0x253654) } else { Color::hex(0xdbeafe) };
+                        let dir_col = if dark { Color::hex(0x60a5fa) } else { Color::hex(0x2563eb) };
+                        let file_col = if dark { Color::hex(0x9ca3af) } else { Color::hex(0x6b7280) };
                         let (_, stack_resp) = ui.stack().w(item_width).children_with_response(|ui| {
                             let (_, resp) = ui.container(
                                     cpui::Style::column()
                                         .w(item_width).p(2).gap(1).items_center()
-                                        .when(selected, |s| s.bg(Color::hex(0xdbeafe))),
+                                        .when(selected, |s| s.bg(sel_bg)),
                                 )
                                 .children_with_response(|ui| {
                                     ui.row().w_fill().items_start().children(|ui| {
@@ -1663,9 +1715,9 @@ impl FilesApp {
                                             ui.image(bmp).w(26).h(26).tooltip(&tip);
                                         } else {
                                             ui.icon(icon_of(e)).size(26).text_color(if e.is_dir {
-                                                Color::hex(0x2563eb)
+                                                dir_col
                                             } else {
-                                                Color::hex(0x6b7280)
+                                                file_col
                                             }).tooltip(&tip);
                                         }
                                         ui.spacer();
@@ -1786,7 +1838,8 @@ impl FilesApp {
         let custom: Vec<(usize, String)> = self.cfg.menu.iter().enumerate()
             .map(|(idx, cmd)| (idx, cmd.label.clone())).collect();
         if let Some(target) = self.staging_menu_target {
-            ui.with_theme(menu_theme(), |ui| {
+            let dark = self.is_dark();
+        ui.with_theme(menu_theme(dark), |ui| {
                 ui.context_menu(&target).children(|ui| {
                     if ui.menu_item("打开").icon(IconName::ExternalLink).clicked() { action = Some(MenuAction::Open); }
                     if ui.menu_item("打开文件位置").icon(IconName::FolderOpen).clicked() { action = Some(MenuAction::OpenLocation); }
@@ -1857,6 +1910,16 @@ impl FilesApp {
                         cfg_changed |= ui.slider(&mut self.cfg.padding, 1.0..=24.0).step(1.0).w(120).changed();
                         ui.text(format!("{}px", self.cfg.padding.round() as u32)).muted();
                     });
+                });
+                ui.field("外观主题").children(|ui| {
+                    let themes: Vec<(String, &'static str)> = vec![
+                        ("light".into(), "浅色"), ("dark".into(), "深色")
+                    ];
+                    if ui.select(&mut self.settings.theme, &themes).small().changed() {
+                        self.cfg.theme = self.settings.theme.clone();
+                        self.persist();
+                        cfg_changed = true;
+                    }
                 });
                 ui.field("显示模式").children(|ui| {
                     let modes: Vec<(String, &'static str)> = vec![
@@ -1988,7 +2051,12 @@ impl App for FilesApp {
             }
         }
 
-        let theme = base_theme(self.cfg.font_size_px());
+        let dark = self.is_dark();
+        let sz = self.cfg.font_size_px();
+        let theme = base_theme(sz, dark);
+        ui.set_themes(base_theme(sz, false), base_theme(sz, true));
+        ui.set_appearance(if dark { Appearance::Dark } else { Appearance::Light });
+        ui.set_theme(theme.clone());
         ui.with_theme(theme, |ui| {
             self.panel(ui);
         });
