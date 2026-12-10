@@ -10,6 +10,6 @@ longitudes = [106.62382, 108.37407]
 weather_cache_minutes = 120
 show_clock = true
 margin = 16
-card_width = 240
+card_width = 200
 cache_file = "weather-cache.json"
 api_timeout_secs = 30

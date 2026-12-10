@@ -746,6 +746,226 @@ pub fn clipboard_save_image(dir: &Path) -> Result<Option<String>, String> {
     Ok(Some(name))
 }
 
+/// 使用系统自带 `bcrypt.dll`（硬件加速 SHA-NI）流式计算文件 SHA256，返回 64 位小写十六进制字符串。
+pub fn file_sha256(path: &Path) -> Result<String, String> {
+    use std::ffi::c_void;
+    use std::io::Read;
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    type FnOpenAlg = unsafe extern "system" fn(*mut *mut c_void, *const u16, *const u16, u32) -> i32;
+    type FnCloseAlg = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+    type FnGetProp = unsafe extern "system" fn(*mut c_void, *const u16, *mut u8, u32, *mut u32, u32) -> i32;
+    type FnCreateHash = unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut u8, u32, *mut u8, u32, u32) -> i32;
+    type FnHashData = unsafe extern "system" fn(*mut c_void, *const u8, u32, u32) -> i32;
+    type FnFinishHash = unsafe extern "system" fn(*mut c_void, *mut u8, u32, u32) -> i32;
+    type FnDestroyHash = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    let mut file = std::fs::File::open(path).map_err(|e| format!("打开文件失败: {e}"))?;
+
+    unsafe {
+        let dll = LoadLibraryW(wide("bcrypt.dll").as_ptr());
+        if dll.is_null() {
+            return Err("无法加载 bcrypt.dll".into());
+        }
+        let load_fn = |name: &[u8]| -> Option<*const c_void> {
+            GetProcAddress(dll, name.as_ptr()).map(|f| f as *const c_void)
+        };
+        let (
+            Some(p_open),
+            Some(p_close),
+            Some(p_prop),
+            Some(p_create),
+            Some(p_data),
+            Some(p_finish),
+            Some(p_destroy),
+        ) = (
+            load_fn(b"BCryptOpenAlgorithmProvider\0"),
+            load_fn(b"BCryptCloseAlgorithmProvider\0"),
+            load_fn(b"BCryptGetProperty\0"),
+            load_fn(b"BCryptCreateHash\0"),
+            load_fn(b"BCryptHashData\0"),
+            load_fn(b"BCryptFinishHash\0"),
+            load_fn(b"BCryptDestroyHash\0"),
+        ) else {
+            FreeLibrary(dll);
+            return Err("bcrypt.dll 缺少导出函数".into());
+        };
+
+        let open_alg: FnOpenAlg = std::mem::transmute(p_open);
+        let close_alg: FnCloseAlg = std::mem::transmute(p_close);
+        let get_prop: FnGetProp = std::mem::transmute(p_prop);
+        let create_hash: FnCreateHash = std::mem::transmute(p_create);
+        let hash_data: FnHashData = std::mem::transmute(p_data);
+        let finish_hash: FnFinishHash = std::mem::transmute(p_finish);
+        let destroy_hash: FnDestroyHash = std::mem::transmute(p_destroy);
+
+        let mut alg: *mut c_void = std::ptr::null_mut();
+        let st = open_alg(&mut alg, wide("SHA256").as_ptr(), std::ptr::null(), 0);
+        if st != 0 || alg.is_null() {
+            FreeLibrary(dll);
+            return Err(format!("初始化 SHA256 算法失败 (0x{st:08x})"));
+        }
+
+        let mut obj_len: u32 = 0;
+        let mut got: u32 = 0;
+        let st_prop = get_prop(
+            alg,
+            wide("ObjectLength").as_ptr(),
+            (&mut obj_len as *mut u32) as *mut u8,
+            4,
+            &mut got,
+            0,
+        );
+        if st_prop != 0 || obj_len == 0 {
+            close_alg(alg, 0);
+            FreeLibrary(dll);
+            return Err(format!("获取哈希对象长度失败 (0x{st_prop:08x})"));
+        }
+
+        let mut hash_obj = vec![0u8; obj_len as usize];
+        let mut hhash: *mut c_void = std::ptr::null_mut();
+        let st_create = create_hash(
+            alg,
+            &mut hhash,
+            hash_obj.as_mut_ptr(),
+            obj_len,
+            std::ptr::null_mut(),
+            0,
+            0,
+        );
+        if st_create != 0 || hhash.is_null() {
+            close_alg(alg, 0);
+            FreeLibrary(dll);
+            return Err(format!("创建哈希句柄失败 (0x{st_create:08x})"));
+        }
+
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut io_err: Option<String> = None;
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let st_d = hash_data(hhash, buf.as_ptr(), n as u32, 0);
+                    if st_d != 0 {
+                        io_err = Some(format!("计算哈希失败 (0x{st_d:08x})"));
+                        break;
+                    }
+                }
+                Err(e) => {
+                    io_err = Some(format!("读取文件失败: {e}"));
+                    break;
+                }
+            }
+        }
+
+        let mut digest = [0u8; 32];
+        let res = if let Some(err) = io_err {
+            Err(err)
+        } else {
+            let st_f = finish_hash(hhash, digest.as_mut_ptr(), 32, 0);
+            if st_f == 0 {
+                let mut hex = String::with_capacity(64);
+                for b in digest {
+                    use std::fmt::Write;
+                    let _ = write!(&mut hex, "{b:02x}");
+                }
+                Ok(hex)
+            } else {
+                Err(format!("完成哈希失败 (0x{st_f:08x})"))
+            }
+        };
+
+        destroy_hash(hhash);
+        close_alg(alg, 0);
+        FreeLibrary(dll);
+        res
+    }
+}
+
+/// 系统总 CPU 占用率与内存占用率采样器（基于 `GetSystemTimes` 与 `GlobalMemoryStatusEx`）。
+pub struct SysStatsSampler {
+    prev_idle: u64,
+    prev_kernel: u64,
+    prev_user: u64,
+    last_cpu: u8,
+}
+
+impl SysStatsSampler {
+    pub fn new() -> Self {
+        let (idle, kernel, user) = Self::read_times();
+        Self {
+            prev_idle: idle,
+            prev_kernel: kernel,
+            prev_user: user,
+            last_cpu: 0,
+        }
+    }
+
+    fn read_times() -> (u64, u64, u64) {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetSystemTimes;
+        let to_u64 = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+        let mut idle = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        unsafe {
+            if GetSystemTimes(&mut idle, &mut kernel, &mut user) != 0 {
+                return (to_u64(idle), to_u64(kernel), to_u64(user));
+            }
+        }
+        (0, 0, 0)
+    }
+
+    pub fn sample(&mut self) -> (u8, u8) {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+        let (idle, kernel, user) = Self::read_times();
+        let d_idle = idle.saturating_sub(self.prev_idle);
+        let d_kernel = kernel.saturating_sub(self.prev_kernel);
+        let d_user = user.saturating_sub(self.prev_user);
+        let total = d_kernel.saturating_add(d_user);
+        if total > 0 {
+            let busy = total.saturating_sub(d_idle);
+            self.last_cpu = ((busy * 100) / total).min(100) as u8;
+            self.prev_idle = idle;
+            self.prev_kernel = kernel;
+            self.prev_user = user;
+        }
+
+        let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        let mem_pct = unsafe {
+            if GlobalMemoryStatusEx(&mut mem) != 0 {
+                mem.dwMemoryLoad.min(100) as u8
+            } else {
+                0
+            }
+        };
+        (self.last_cpu, mem_pct)
+    }
+}
+
+/// 全局共享的系统 CPU 与内存采样缓存（2 秒内复用同一次采样结果，保证各处显示一致且只采样一次）。
+pub fn shared_sys_stats() -> (u8, u8) {
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<(SysStatsSampler, (u8, u8), Instant)>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| {
+        let mut sampler = SysStatsSampler::new();
+        let stats = sampler.sample();
+        Mutex::new((sampler, stats, Instant::now()))
+    });
+    let Ok(mut guard) = lock.lock() else {
+        return (0, 0);
+    };
+    if guard.2.elapsed() >= Duration::from_secs(2) {
+        let stats = guard.0.sample();
+        guard.1 = stats;
+        guard.2 = Instant::now();
+    }
+    guard.1
+}
+
 /// 复制文本路径（Ctrl+Shift+C），每行一个。
 
 

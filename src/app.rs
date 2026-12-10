@@ -166,6 +166,7 @@ enum MenuAction {
     DeletePermanently,
     Rename,
     Refresh,
+    ViewSha256,
     AddToStaging,
     RemoveFromStaging,
     ClearStaging,
@@ -212,6 +213,13 @@ struct PasteConflict {
     conflicts: Vec<String>,
 }
 
+struct Sha256State {
+    name: String,
+    size_text: String,
+    rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    result: Option<Result<String, String>>,
+}
+
 pub struct FilesApp {
     cfg: Config,
     settings: Settings,
@@ -240,6 +248,9 @@ pub struct FilesApp {
     /// 粘贴/拖入同名冲突弹窗
     paste_conflict: Option<PasteConflict>,
     pending_open_conflict: bool,
+    /// 查看文件 SHA256 弹窗
+    sha256_dialog: Option<Sha256State>,
+    pending_open_sha256: bool,
     /// 待执行的右键/键盘动作，在 ui 外做（避免 ui 借用冲突）
     pending: Vec<PendingAction>,
     /// 待写入剪贴板的路径文本（ui.copy_text 只能在 ui() 里调）
@@ -261,6 +272,9 @@ pub struct FilesApp {
     zip_text: String,
     zip_fmt: String,
     pending_open_zip: bool,
+    /// 系统总 CPU 与内存占用率（共享全局 2 秒采样缓存）
+    sys_stats: (u8, u8),
+    sys_visible: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 系统文件图标缓存（普通文件按扩展名缓存，目录/exe/lnk 等按完整路径缓存）
     #[cfg_attr(not(windows), allow(dead_code))]
     sys_icons: std::collections::HashMap<String, Option<cpui::Bitmap>>,
@@ -338,11 +352,15 @@ impl FilesApp {
             pending_open_rename: false,
             paste_conflict: None,
             pending_open_conflict: false,
+            sha256_dialog: None,
+            pending_open_sha256: false,
             zip_folder: None,
             zip_paths: Vec::new(),
             zip_text: String::new(),
             zip_fmt: "zip".into(),
             pending_open_zip: false,
+            sys_stats: (0, 0),
+            sys_visible: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             pending: Vec::new(),
             pending_text: None,
             active_folder: 0,
@@ -805,6 +823,7 @@ impl FilesApp {
                         self.set_status(format!("已执行「{}」×{}", cmd.label, action.paths.len()));
                     }
                 }
+                MenuAction::ViewSha256 => {}
             }
         }
         #[cfg(not(windows))]
@@ -885,6 +904,43 @@ impl FilesApp {
     fn open_zip_dialog(&mut self, i: usize) {
         let paths = self.selected_paths(i);
         self.open_zip_dialog_paths(i, paths);
+    }
+
+    fn open_sha256_dialog(&mut self, i: usize) {
+        let Some(idx) = self.selections.get(i).and_then(|s| s.iter().next().copied()) else {
+            return;
+        };
+        let Some(entry) = self.lists.get(i).and_then(|l| l.get(idx)) else {
+            return;
+        };
+        if entry.is_dir {
+            return;
+        }
+        let path = entry.path.clone();
+        let name = entry.name.clone();
+        let size_text = format_size(entry.size);
+        #[cfg(windows)]
+        let rx = {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let waker = self.waker.clone();
+            std::thread::spawn(move || {
+                let res = win::file_sha256(&path);
+                let _ = tx.send(res);
+                if let Some(w) = waker {
+                    w.wake();
+                }
+            });
+            Some(rx)
+        };
+        #[cfg(not(windows))]
+        let rx = None;
+        self.sha256_dialog = Some(Sha256State {
+            name,
+            size_text,
+            rx,
+            result: None,
+        });
+        self.pending_open_sha256 = true;
     }
 
     fn panel(&mut self, ui: &mut Ui<'_>) {
@@ -976,7 +1032,22 @@ impl FilesApp {
             });
         let age = self.status_at.elapsed();
         let color = if age.as_secs() < 4 { Color::hex(0x2563eb) } else { Color::hex(0x9ca3af) };
-        ui.text(&self.status).text_sm().text_color(color);
+        let dark = self.is_dark();
+        let (cpu, mem) = self.sys_stats;
+        let pill_bg = if dark { Color::hex(0x25252f) } else { Color::hex(0xf1f3f5) };
+        let pill_fg = if dark { Color::hex(0xb8c0cc) } else { Color::hex(0x4b5563) };
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.text(&self.status).text_sm().text_color(color);
+            ui.spacer();
+            ui.row().gap(6).children(|ui| {
+                ui.row().bg(pill_bg).rounded(999).px(8).py(2).children(|ui| {
+                    ui.text(format!("CPU {cpu}%")).text_sm().text_color(pill_fg);
+                });
+                ui.row().bg(pill_bg).rounded(999).px(8).py(2).children(|ui| {
+                    ui.text(format!("内存 {mem}%")).text_sm().text_color(pill_fg);
+                });
+            });
+        });
 
         ui.scroll().fill().gap(8.0).children(|ui| {
             if self.show_settings {
@@ -1204,6 +1275,64 @@ impl FilesApp {
             }
         }
 
+        // 查看文件 SHA256 弹窗（支持普通多行文本展示 + 一键复制）。
+        if self.pending_open_sha256 {
+            self.pending_open_sha256 = false;
+            ui.open_dialog("sha256");
+        }
+        if let Some(st) = &mut self.sha256_dialog {
+            if st.result.is_none() {
+                if let Some(rx) = &st.rx {
+                    if let Ok(res) = rx.try_recv() {
+                        st.result = Some(res);
+                        st.rx = None;
+                    }
+                }
+            }
+            let name = st.name.clone();
+            let size_text = st.size_text.clone();
+            let result = st.result.clone();
+            let mut close = false;
+            let mut copy_hash: Option<String> = None;
+            ui.dialog("sha256").title("文件 SHA256").children(|ui| {
+                ui.text(format!("{name}  ({size_text})")).text_sm().muted();
+                match &result {
+                    None => {
+                        ui.text("正在计算 SHA256，请稍候...").text_sm();
+                    }
+                    Some(Ok(hash)) => {
+                        let display = if hash.len() == 64 {
+                            format!("{}\n{}", &hash[..32], &hash[32..])
+                        } else {
+                            hash.clone()
+                        };
+                        ui.text(display).mono();
+                    }
+                    Some(Err(err)) => {
+                        ui.text(format!("计算失败：{err}")).text_sm();
+                    }
+                }
+                ui.row().gap(8).children(|ui| {
+                    if let Some(Ok(hash)) = &result {
+                        if ui.button("复制 SHA256").primary().clicked() {
+                            copy_hash = Some(hash.clone());
+                        }
+                    }
+                    if ui.button("关闭").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            if let Some(hash) = copy_hash {
+                self.pending_text = Some(hash);
+                self.set_status("已复制 SHA256");
+            }
+            if close {
+                ui.close_dialog("sha256");
+                self.sha256_dialog = None;
+            }
+        }
+
         if self.pending_add_folder {
             self.pending_add_folder = false;
             ui.show_file_dialog("add-folder", cpui::FileDialog::open_folder().title("选择文件夹"));
@@ -1344,6 +1473,7 @@ impl FilesApp {
                 .is_some_and(|e| !e.is_dir && is_archive_path(&e.path.to_string_lossy()));
             let show_npp = first_is_file && !self.cfg.notepadpp.trim().is_empty();
             let show_bz = first_is_archive && !self.cfg.bandizip.trim().is_empty();
+            let show_sha256 = selected.len() == 1 && first_is_file;
             let mut picked: Option<MenuAction> = None;
             let dark = self.is_dark();
         ui.with_theme(menu_theme(dark), |ui| {
@@ -1388,6 +1518,9 @@ impl FilesApp {
                     if ui.menu_item("粘贴 (Ctrl+V)").icon(IconName::Clipboard).clicked() {
                         picked = Some(MenuAction::Paste);
                     }
+                    if show_sha256 && ui.menu_item("查看 SHA256").icon(IconName::FileCode).clicked() {
+                        picked = Some(MenuAction::ViewSha256);
+                    }
                     ui.menu_separator();
                     if ui.menu_item("重命名 (F2)").icon(IconName::Edit).clicked() {
                         picked = Some(MenuAction::Rename);
@@ -1426,6 +1559,8 @@ impl FilesApp {
                 self.pending_open_rename = true;
             } else if matches!(action, MenuAction::BandizipCreateZip) {
                 self.open_zip_dialog(i);
+            } else if matches!(action, MenuAction::ViewSha256) {
+                self.open_sha256_dialog(i);
             } else {
                 self.queue_action(i, action, String::new());
             }
@@ -1565,6 +1700,7 @@ impl FilesApp {
         let mut action: Option<MenuAction> = None;
         let custom: Vec<(usize, String)> = self.cfg.menu.iter().enumerate()
             .map(|(idx, cmd)| (idx, cmd.label.clone())).collect();
+        let show_sha256 = self.selections.get(i).is_some_and(|s| s.len() == 1) && first_is_file;
         if let Some(target) = self.icon_menu_target {
         let dark = self.is_dark();
         ui.with_theme(menu_theme(dark), |ui| {
@@ -1583,6 +1719,7 @@ impl FilesApp {
                 if ui.menu_item("复制文件名").icon(IconName::Clipboard).clicked() { action = Some(MenuAction::CopyFileName); }
                 if ui.menu_item("复制文件名(逗号)").icon(IconName::Clipboard).clicked() { action = Some(MenuAction::CopyFileNameComma); }
                 if ui.menu_item("粘贴 (Ctrl+V)").icon(IconName::Clipboard).clicked() { action = Some(MenuAction::Paste); }
+                if show_sha256 && ui.menu_item("查看 SHA256").icon(IconName::FileCode).clicked() { action = Some(MenuAction::ViewSha256); }
                 ui.menu_separator();
                 if ui.menu_item("重命名 (F2)").icon(IconName::Edit).clicked() { action = Some(MenuAction::Rename); }
                 if ui.menu_item("删除到回收站 (Delete)").icon(IconName::Trash).danger().clicked() { action = Some(MenuAction::Recycle); }
@@ -1609,6 +1746,8 @@ impl FilesApp {
                 self.pending_open_rename = true;
             } else if matches!(kind, MenuAction::BandizipCreateZip) {
                 self.open_zip_dialog(i);
+            } else if matches!(kind, MenuAction::ViewSha256) {
+                self.open_sha256_dialog(i);
             } else {
                 self.queue_action(i, kind, String::new());
             }
@@ -2111,7 +2250,23 @@ impl App for FilesApp {
                     let _ = native;
                 }
             }
+            let waker_bg = waker.clone();
+            let vis_bg = self.sys_visible.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if vis_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                    waker_bg.wake();
+                }
+            });
             self.waker = Some(waker);
+        }
+        let is_vis = app.is_window_visible(main_window());
+        self.sys_visible.store(is_vis, std::sync::atomic::Ordering::Relaxed);
+        if is_vis {
+            #[cfg(windows)]
+            {
+                self.sys_stats = win::shared_sys_stats();
+            }
         }
 
         #[cfg(windows)]

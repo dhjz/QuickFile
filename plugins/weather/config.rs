@@ -41,7 +41,7 @@ impl Default for WeatherConfig {
             cache_minutes: 120.0,
             show_clock: true,
             margin: 16.0,
-            card_width: 240.0,
+            card_width: 200.0,
             cache_file: "weather-cache.json".into(),
             api_timeout_secs: 30.0,
         }

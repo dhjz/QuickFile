@@ -8,6 +8,7 @@ use cpui::{App, Color, Font, FontWeight, Painter, Rect, Ui};
 use super::config::{Cache, WeatherConfig, city_key};
 use super::weather::{Fetch, clock_seconds, hash_key, sun_times, today_now, weather_name};
 use crate::log;
+use crate::win::shared_sys_stats;
 
 const SHADOW_PAD: f32 = 32.0;
 const PAD_X: f32 = 12.0;
@@ -187,8 +188,9 @@ impl App for WeatherApp {
         let cache = &self.cache;
         let error_note = self.error_note;
         let sun_text = self.sun_cache.as_ref().map(|(_, _, s)| s.as_str());
+        let sys_stats = shared_sys_stats();
         ui.canvas(cpui::Sizing::Fixed(w), cpui::Sizing::Fixed(h))
-            .paint(move |p| draw(cfg, cache, p, now, error_note, sun_text));
+            .paint(move |p| draw(cfg, cache, p, now, error_note, sun_text, sys_stats));
     }
 }
 
@@ -199,6 +201,7 @@ fn draw(
     now: u64,
     error_note: bool,
     sun_text: Option<&str>,
+    sys_stats: (u8, u8),
 ) {
     let (cw, ch) = (cfg.card_width, card_height(cfg));
     let card = Rect::new(SHADOW_PAD, SHADOW_PAD, cw, ch);
@@ -239,6 +242,30 @@ fn draw(
 
     let place_name = main.map(|pl| pl.name.as_str()).unwrap_or("未知城市");
     p.text(f_place, (card.x + PAD_X, y), place_name, c_place);
+
+    // 右上角系统总 CPU 与内存占用率胶囊标签。
+    let (cpu, mem) = sys_stats;
+    let f_pill = Font::ui(10.5).weight(FontWeight::MEDIUM);
+    let pill_bg = if dark {
+        Color { r: 1.0, g: 1.0, b: 1.0, a: 0.14 }
+    } else {
+        Color { r: 0.0, g: 0.0, b: 0.0, a: 0.24 }
+    };
+    let pill_fg = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.94 };
+    let cpu_txt = format!("CPU {cpu}%");
+    let mem_txt = format!("内存 {mem}%");
+    let pad_h = 7.0;
+    let pill_h = 17.0;
+    let mem_w = p.measure(f_pill, &mem_txt) + pad_h * 2.0;
+    let cpu_w = p.measure(f_pill, &cpu_txt) + pad_h * 2.0;
+    let mem_x = inner_right - mem_w;
+    let cpu_x = mem_x - 5.0 - cpu_w;
+    let pill_y = y - 1.0;
+    p.rounded(Rect::new(cpu_x, pill_y, cpu_w, pill_h), pill_h / 2.0, pill_bg);
+    p.text(f_pill, (cpu_x + pad_h, pill_y + 2.0), &cpu_txt, pill_fg);
+    p.rounded(Rect::new(mem_x, pill_y, mem_w, pill_h), pill_h / 2.0, pill_bg);
+    p.text(f_pill, (mem_x + pad_h, pill_y + 2.0), &mem_txt, pill_fg);
+
     y += TOP_ROW_H + TOP_GAP;
 
     let (code, temp, lo, hi) = report.map(today_now).unwrap_or((None, None, None, None));
