@@ -107,3 +107,29 @@ files-cpui/
 ## 致谢
 
 - [CPUI](https://github.com/DEEIX-AI/cpui)：本项目基于 CPUI 纯 CPU 渲染 UI 框架构建。
+
+## 插件系统（`--features plugins`）
+
+支持通过 Cargo Feature 按需启用插件：打包纯净版时零额外依赖、零体积与内存开销；打包插件版时内置独立插件模块，托盘右键菜单会自动展示各插件的显隐开关与当前版本号。
+
+### 已内置插件
+
+- **天气卡片（`plugins/weather`）**：桌面右上角透明天气与时钟小组件，基于 `cpui::Offscreen` + 单线程 `D3D11 / DXGI / DirectComposition` 渲染，挂载在桌面壁纸上方、桌面图标下方，不响应 `Win+D`，支持鼠标穿透与工作集内存自动裁剪（日常约 ~8 MB）。
+
+### 配置与数据目录
+
+- **插件配置**：exe 同目录 `config-plugins.toml`（模板见 `config/config-plugins.toml`），按 `[weather]` 等分段隔离，修改后重启生效；可将 `enabled = false` 关闭对应插件。
+- **运行数据**：`app.log`、`config.json`、`weather-cache.json` 等运行期生成文件统一存放在 exe 同目录的 `data/` 子目录下，保持主目录整洁。
+
+### 插件版打包（`build.bat`）
+
+运行 `build.bat`（或传参 `build.bat 1|2|9`）可按版本号（读取 `Cargo.toml` 的 `version`）输出压缩包到 `dist/`：
+- `1`：纯净版 → `dist/QuickFile.<version>.win_x64.zip`（`QuickFile.exe` + `config.toml`）
+- `2`：插件版 → `dist/QuickFile_plugins.<version>.win_x64.zip`（`QuickFile.exe` + `config.toml` + `config-plugins.toml`）
+- `9`：同时打包以上两个版本
+
+### 扩展新插件
+
+1. 在 `plugins/<name>/` 下实现插件逻辑，并在 `src/plugins.rs` 的 `start_all()` 中注册 `PluginEntry { label, toggle, stop }`；
+2. 在 `Cargo.toml` 中为新插件声明可选 feature 并加入 `plugins = [...]` 聚合列表；
+3. 在 `config/config-plugins.toml` 中新增 `[<name>]` 配置段即可。

@@ -5,6 +5,7 @@ mod config;
 mod fs;
 mod hotkey;
 mod log;
+mod plugins;
 mod settings;
 #[cfg(windows)]
 mod win;

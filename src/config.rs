@@ -77,6 +77,12 @@ pub fn config_path() -> PathBuf {
     exe_dir().join("config.toml")
 }
 
+pub fn data_dir() -> PathBuf {
+    let dir = exe_dir().join("data");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
 impl Config {
     pub fn load() -> Self {
         match fs::read_to_string(config_path()) {

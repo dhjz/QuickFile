@@ -1,0 +1,14 @@
+# QuickFile 插件配置（放在 QuickFile.exe 同目录，修改后重启生效）
+
+[weather]
+enabled = true
+title = "Weather"
+places = ["渝北", "万州"]
+latitudes = [29.72365, 30.81601]
+longitudes = [106.62382, 108.37407]
+weather_cache_minutes = 120
+show_clock = true
+margin = 16
+card_width = 240
+cache_file = "weather-cache.json"
+api_timeout_secs = 30

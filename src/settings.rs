@@ -1,11 +1,11 @@
-//! 运行时状态：config.json（exe 同目录）。文件夹列表、排序、窗口位置/显示状态都落这里。
+//! 运行时状态：data\config.json（exe 同目录 data 子目录）。文件夹列表、排序、窗口位置/显示状态都落这里。
 //! config.toml 只放静态默认值；差异只在首次启动和「保存」时写入 json。
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::exe_dir;
+use crate::config::data_dir;
 use crate::fs::SortRule;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -44,7 +44,7 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn path() -> PathBuf { exe_dir().join("config.json") }
+    pub fn path() -> PathBuf { data_dir().join("config.json") }
 
     pub fn load() -> Self {
         // 只有 config.json 不存在（或读/解析失败）才算首次启动；文件在但 folders 为空

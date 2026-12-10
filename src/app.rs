@@ -125,6 +125,7 @@ pub(crate) enum TrayClick {
     Toggle,
     Settings,
     Refresh,
+    Plugin(usize),
     Quit,
 }
 
@@ -275,6 +276,7 @@ pub struct FilesApp {
     native_ready: bool,
     /// 文件区高度：只有一个文件夹时撑满窗口，多个文件夹时沿用原高度。
     list_height: f32,
+    plugins: Vec<crate::plugins::PluginEntry>,
 }
 
 #[cfg(windows)]
@@ -351,6 +353,7 @@ impl FilesApp {
             last_refresh: Instant::now(),
             native_ready: false,
             list_height: 180.0,
+            plugins: Vec::new(),
             settings,
         };
         app.rebuild_lists();
@@ -1893,7 +1896,7 @@ impl FilesApp {
                 });
             });
             ui.text(format!("当前快捷键：{}", hint(&self.cfg.hotkey_toggle))).muted();
-            ui.text("配置文件：exe 同目录 config.toml / config.json").muted();
+            ui.text("配置：config.toml；运行数据：data\\config.json").muted();
         });
         if cfg_changed {
             self.cfg.save();
@@ -2021,6 +2024,12 @@ impl App for FilesApp {
             log::info("打开主窗口");
             app.open_window(main_window(), self.window_options());
             self.settings.window_visible = true;
+            self.plugins = crate::plugins::start_all();
+            #[cfg(windows)]
+            {
+                let labels: Vec<&'static str> = self.plugins.iter().map(|p| p.label).collect();
+                win::set_plugin_menu_items(labels);
+            }
         }
         if self.waker.is_none() {
             let waker = app.waker();
@@ -2106,7 +2115,15 @@ impl App for FilesApp {
                             app.focus_window(main_window());
                         }
                         TrayClick::Refresh => self.rebuild_lists(),
+                        TrayClick::Plugin(idx) => {
+                            if let Some(p) = self.plugins.get(idx) {
+                                (p.toggle)();
+                            }
+                        }
                         TrayClick::Quit => {
+                            for p in self.plugins.drain(..) {
+                                (p.stop)();
+                            }
                             self.persist();
                             app.quit();
                             return;

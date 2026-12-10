@@ -55,7 +55,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     GetAncestor, GA_ROOT, GetCursorPos, WindowFromPoint, LoadCursorW, SetCursor, IDC_NO,
     HWND_BOTTOM, HWND_MESSAGE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, LoadImageW, MF_SEPARATOR, MF_STRING,
+    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, LoadImageW, MF_GRAYED, MF_SEPARATOR, MF_STRING,
     PostMessageW, RegisterClassW, ShowWindow, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW,
     SetWindowPos, TrackPopupMenu, TPM_RETURNCMD, TPM_RIGHTBUTTON, GWLP_WNDPROC,
@@ -92,6 +92,11 @@ const WAKE_EVENT: &str = "Local\\QuickFile.ShowPanel\0";
 static TRAY_TX: OnceLock<Sender<NativeEvent>> = OnceLock::new();
 static EVENT_TX: OnceLock<Sender<NativeEvent>> = OnceLock::new();
 static WAKE: OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+static PLUGIN_MENU_LABELS: OnceLock<Vec<&'static str>> = OnceLock::new();
+
+pub fn set_plugin_menu_items(labels: Vec<&'static str>) {
+    let _ = PLUGIN_MENU_LABELS.set(labels);
+}
 /// 当前选中的文件路径，app 每帧写入；窗口子类在鼠标拖动开始时读它启动 OLE 拖放。
 static DRAG_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// 文件表在窗口内的逻辑矩形 (x, y, w, h)，app 每帧写入。
@@ -196,16 +201,30 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() { return; }
     let items: &[(u32, &str)] = &[
-        (1, "显示/隐藏窗口"), (2, "设置"), (3, "刷新文件"), (4, "退出"),
+        (1, "显示/隐藏窗口"), (2, "设置"), (3, "刷新文件"),
     ];
     for (id, label) in items {
-        if *id == 4 {
-            unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()); }
-        }
         let mut text: Vec<u16> = label.encode_utf16().collect();
         text.push(0);
         unsafe { AppendMenuW(menu, MF_STRING, *id as usize, text.as_ptr()); }
     }
+    if let Some(plugins) = PLUGIN_MENU_LABELS.get() {
+        if !plugins.is_empty() {
+            unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()); }
+            for (idx, label) in plugins.iter().enumerate() {
+                let mut text: Vec<u16> = label.encode_utf16().collect();
+                text.push(0);
+                unsafe { AppendMenuW(menu, MF_STRING, 100 + idx, text.as_ptr()); }
+            }
+        }
+    }
+    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()); }
+    let mut ver_text: Vec<u16> = format!("版本号: {}", env!("CARGO_PKG_VERSION")).encode_utf16().collect();
+    ver_text.push(0);
+    unsafe { AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, ver_text.as_ptr()); }
+    let mut quit_text: Vec<u16> = "退出".encode_utf16().collect();
+    quit_text.push(0);
+    unsafe { AppendMenuW(menu, MF_STRING, 4, quit_text.as_ptr()); }
     unsafe { SetForegroundWindow(hwnd); }
     let mut pos = POINT { x: 0, y: 0 };
     let picked = if unsafe { GetCursorPos(&mut pos) } != 0 {
@@ -220,6 +239,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         2 => Some(TrayClick::Settings),
         3 => Some(TrayClick::Refresh),
         4 => Some(TrayClick::Quit),
+        n if n >= 100 => Some(TrayClick::Plugin((n - 100) as usize)),
         _ => None,
     };
     if let (Some(a), Some(tx)) = (action, TRAY_TX.get()) {
