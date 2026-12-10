@@ -1,0 +1,10 @@
+target/
+*.lock
+.vscode
+dist/
+
+# 各 crate 的 Cargo.lock 必须入库：锁定依赖版本，CI 才能命中 crate 缓存
+!danmu/Cargo.lock
+!danmu-cpui/Cargo.lock
+!weather-cpui/Cargo.lock
+!files-cpui/Cargo.lock

@@ -1,0 +1,44 @@
+[package]
+name = "files-cpui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "QuickFile · 速览文件：CPUI 纯 CPU 渲染的快捷桌面文件箱，透明置顶、文件夹分组、资源管理器式交互"
+license = "MIT"
+
+[[bin]]
+name = "QuickFile"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+incremental = false
+
+[dependencies]
+cpui = { version = "=0.2.0", features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Threading",
+  "Win32_System_Time",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Registry",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
+  "Win32_System_Com",
+  "Win32_System_Ole",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_Graphics_Gdi",
+] }

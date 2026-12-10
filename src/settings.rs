@@ -1,0 +1,228 @@
+//! 运行时状态：config.json（exe 同目录）。文件夹列表、排序、窗口位置/显示状态都落这里。
+//! config.toml 只放静态默认值；差异只在首次启动和「保存」时写入 json。
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::config::exe_dir;
+use crate::fs::SortRule;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Folder {
+    pub path: String,
+    pub alias: String,
+    pub enabled: bool,
+    /// 文件夹之间的顺序（越小越靠前），上移/下移调整的是它。
+    pub order: usize,
+    pub sort: SortRule,
+    /// 当前浏览的目录：初始为 path，双击子目录后往里走。
+    pub current: String,
+}
+
+impl Default for Folder {
+    fn default() -> Self {
+        Self {
+            path: String::new(), alias: String::new(), enabled: true, order: 0,
+            sort: SortRule::default(), current: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub folders: Vec<Folder>,
+    pub window_pos: Option<(f32, f32)>,
+    /// 上次退出/隐藏时主窗口是否可见。单例恢复时用它决定显示还是继续隐藏。
+    pub window_visible: bool,
+    /// 文件显示模式（list / icons），界面切换后记住，下次打开沿用。
+    pub view_mode: String,
+    /// 底部文件暂存区（仅存路径快链，不复制文件本身）。
+    pub staging: Vec<String>,
+}
+
+impl Settings {
+    pub fn path() -> PathBuf { exe_dir().join("config.json") }
+
+    pub fn load() -> Self {
+        // 只有 config.json 不存在（或读/解析失败）才算首次启动；文件在但 folders 为空
+        // 是用户主动清空的，必须尊重，不能再把桌面塞回去。
+        let raw = fs::read_to_string(Self::path()).ok();
+        let first_run = raw.is_none();
+        let mut s = raw
+            .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
+            .unwrap_or_default();
+        if first_run {
+            if let Some(desktop) = desktop_dir() {
+                if s.add_folder(desktop) {
+                    s.save(); // 立刻落盘，让它变成一条普通配置，之后完全交给用户管理
+                }
+            }
+        }
+        s.folders.sort_by_key(|f| f.order);
+        // 老配置没写 current 的，回落根目录。
+        for f in &mut s.folders {
+            if f.current.trim().is_empty() { f.current = f.path.clone(); }
+        }
+        if !matches!(s.view_mode.as_str(), "list" | "icons") {
+            s.view_mode = "list".into();
+        }
+        if s.prune_staging() {
+            s.save();
+        }
+        s
+    }
+
+    pub fn save(&self) {
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(Self::path(), text);
+        }
+    }
+
+    /// 加一个文件夹；默认别名取路径末段，排序号接在末尾。
+    pub fn add_folder(&mut self, path: PathBuf) -> bool {
+        let raw = path.to_string_lossy().replace('\\', "/");
+        if self.folders.iter().any(|f| eq_path(&f.path, &raw)) { return false; }
+        let alias = path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| raw.clone());
+        self.folders.push(Folder {
+            path: raw.clone(), alias, enabled: true,
+            order: self.folders.len(), sort: SortRule::default(), current: raw,
+        });
+        true
+    }
+
+    pub fn move_folder(&mut self, index: usize, up: bool) -> bool {
+        let other = if up {
+            if index == 0 { return false; }
+            index - 1
+        } else {
+            if index + 1 >= self.folders.len() { return false; }
+            index + 1
+        };
+        self.folders.swap(index, other);
+        self.reindex();
+        true
+    }
+
+    fn reindex(&mut self) {
+        for (i, f) in self.folders.iter_mut().enumerate() { f.order = i; }
+    }
+
+    pub fn add_staging(&mut self, paths: &[PathBuf]) -> usize {
+        let mut added = 0;
+        for p in paths {
+            if !p.exists() { continue; }
+            let raw = p.to_string_lossy().replace('\\', "/");
+            if !self.staging.iter().any(|x| eq_path(x, &raw)) {
+                self.staging.push(raw);
+                added += 1;
+            }
+        }
+        added
+    }
+
+    pub fn remove_staging_indices(&mut self, indices: &BTreeSet<usize>) {
+        for &idx in indices.iter().rev() {
+            if idx < self.staging.len() {
+                self.staging.remove(idx);
+            }
+        }
+    }
+
+    pub fn prune_staging(&mut self) -> bool {
+        let before = self.staging.len();
+        self.staging.retain(|p| Path::new(p).exists());
+        self.staging.len() != before
+    }
+}
+
+pub fn eq_path(a: &str, b: &str) -> bool {
+    fn norm(s: &str) -> String {
+        s.trim().trim_end_matches('/').trim().to_ascii_lowercase().replace('\\', "/")
+    }
+    norm(a) == norm(b)
+}
+
+/// 系统桌面目录。中文系统叫「桌面」、OneDrive 重定向后位置也不同，必须用 Shell API 取真实路径。
+#[cfg(windows)]
+fn desktop_dir() -> Option<PathBuf> {
+    use windows_sys::Win32::Foundation::MAX_PATH;
+    use windows_sys::Win32::UI::Shell::{CSIDL_DESKTOPDIRECTORY, SHGetFolderPathW};
+    use windows_sys::core::PWSTR;
+
+    let mut buf = [0u16; MAX_PATH as usize];
+    // 拿不到桌面路径时返回 None，不影响首次启动（空文件夹列表照常显示）。
+    let hr = unsafe {
+        SHGetFolderPathW(
+            std::ptr::null_mut(),
+            CSIDL_DESKTOPDIRECTORY as i32,
+            std::ptr::null_mut(),
+            0,
+            buf.as_mut_ptr() as PWSTR,
+        )
+    };
+    if hr < 0 { return None; }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let path: String = String::from_utf16_lossy(&buf[..end]);
+    if path.trim().is_empty() { None } else { Some(PathBuf::from(path)) }
+}
+
+#[cfg(not(windows))]
+fn desktop_dir() -> Option<PathBuf> { None }
+
+/// 路径失效（盘符不存在 / 目录被删）：调用方直接跳过不显示。
+pub fn folder_available(folder: &Folder) -> bool {
+    folder.enabled && !folder.path.trim().is_empty() && Path::new(&folder.path).is_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_mode_defaults_and_rejects_garbage() {
+        let s = Settings::default();
+        assert_eq!(s.view_mode, "");
+        let mut s: Settings = serde_json::from_str(r#"{"view_mode":"icons"}"#).unwrap();
+        assert_eq!(s.view_mode, "icons");
+        s.view_mode = "garbage".into();
+        // 校验在 load 里做；这里只验证序列化往返
+        let json = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.view_mode, "garbage");
+    }
+
+    #[test]
+    fn eq_path_ignores_case_and_separator() {
+        assert!(eq_path("D:/JAVA/", "d:\\java"));
+        assert!(!eq_path("D:/JAVA", "D:/Java2"));
+    }
+
+    #[test]
+    fn empty_folders_from_config_are_respected() {
+        // 把 JSON 里的空列表当普通反序列化处理：load 里不会因 folders 为空而注入桌面。
+        let s: Settings = serde_json::from_str(r#"{"folders":[]}"#).unwrap();
+        assert!(s.folders.is_empty());
+    }
+
+    #[test]
+    fn add_move_reindex() {
+        let mut s = Settings::default();
+        assert!(s.add_folder(PathBuf::from("C:/Users/me/Desktop")));
+        assert!(s.add_folder(PathBuf::from("D:/JAVA")));
+        assert!(!s.add_folder(PathBuf::from("d:/java")));
+        assert_eq!(s.folders[0].alias, "Desktop");
+        assert_eq!(s.folders[1].order, 1);
+        assert!(s.move_folder(1, true));
+        assert_eq!(s.folders[0].alias, "JAVA");
+        assert_eq!(s.folders[0].order, 0);
+        assert_eq!(s.folders[1].order, 1);
+        assert!(!s.move_folder(0, true));
+        assert!(!s.move_folder(1, false));
+    }
+}

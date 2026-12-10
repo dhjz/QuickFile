@@ -1,0 +1,2174 @@
+//! 速览文件：一个透明置顶无边框窗口，多个文件夹分组展示，资源管理器式交互。
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use crate::config::Config;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use cpui::{
+    Align, App, AppControl, Appearance, Color, IconName, Options, Shortcut, Sizing, TextScale, Theme, Ui, Window, Waker,
+};
+
+use crate::fs::{Entry, SortKey, SortOrder, SortRule, dir_size, fmt_mtime, format_size, icon_of, read_dir, sort_entries};
+use crate::log;
+use crate::settings::{Settings, folder_available};
+#[cfg(windows)]
+use crate::win::{self, Native, NativeEvent};
+use crate::hotkey::hint;
+
+static MAIN: OnceLock<Window> = OnceLock::new();
+fn main_window() -> Window { *MAIN.get_or_init(|| Window::MAIN) }
+
+/// 判断 `dest_parent` 是否就是 `src` 本身或其子目录（防止把文件夹拖进自身造成无限递归）。
+fn is_same_or_subpath(src: &std::path::Path, dest_parent: &std::path::Path) -> bool {
+    let Ok(s) = std::fs::canonicalize(src) else { return false };
+    let Ok(d) = std::fs::canonicalize(dest_parent) else { return false };
+    d.starts_with(&s)
+}
+
+/// 找出 `paths` 中在 `into` 目录下已存在同名目标的文件名列表。
+fn find_conflicts(paths: &[PathBuf], into: &std::path::Path) -> Vec<String> {
+    paths.iter()
+        .filter_map(|src| {
+            let name = src.file_name()?;
+            if name.is_empty() { return None; }
+            if src.is_dir() && is_same_or_subpath(src, into) { return None; }
+            if into.join(name).exists() {
+                Some(name.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// 把外部拖进/粘贴进来的文件/文件夹复制到当前浏览目录；`overwrite` 为 false 时同名自动加序号。
+fn import_dropped(paths: &[PathBuf], into: &PathBuf, overwrite: bool) -> usize {
+    let mut n = 0usize;
+    for src in paths {
+        let name = src.file_name().unwrap_or_default();
+        if name.is_empty() { continue; }
+        if src.is_dir() && is_same_or_subpath(src, into) {
+            continue;
+        }
+        let mut dest = into.join(name);
+        if dest.exists() && !overwrite {
+            let stem = src.file_stem().unwrap_or_default().to_string_lossy();
+            let ext = src.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+            let mut i = 2usize;
+            loop {
+                let file_name = if ext.is_empty() {
+                    format!("{stem} ({i})")
+                } else {
+                    format!("{stem} ({i}).{ext}")
+                };
+                let candidate = into.join(file_name);
+                if !candidate.exists() { dest = candidate; break; }
+                i += 1;
+            }
+        }
+        let result = if src.is_dir() {
+            copy_dir(src, &dest)
+        } else {
+            std::fs::copy(src, &dest).map(|_| ())
+        };
+        if result.is_ok() { n += 1; }
+    }
+    n
+}
+
+fn copy_dir(src: &PathBuf, dest: &PathBuf) -> std::io::Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for item in std::fs::read_dir(src)? {
+        let item = item?;
+        let to = dest.join(item.file_name());
+        if item.file_type()?.is_dir() {
+            copy_dir(&item.path(), &to)?;
+        } else {
+            std::fs::copy(item.path(), &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// 显示模式：列表 / 图标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    List,
+    Icons,
+}
+
+/// 面板内容比普通窗口密，采用整数像素字号与 1.0 缩放，保证字体边缘锐利。
+fn base_theme(font_size: u32) -> Theme {
+    Theme::light().with_font_size(font_size)
+}
+
+/// 右键菜单主题：固定 12px 字体，并调小行高与间距。
+fn menu_theme() -> Theme {
+    let mut t = Theme::light().with_font_size(12);
+    t.row_height = 22.0;
+    t.spacing = 4.0;
+    t
+}
+
+static APP_ICON: &[u8] = include_bytes!("../icons/app-icon.png");
+fn icon() -> cpui::Bitmap {
+    cpui::Bitmap::from_png(APP_ICON).expect("内置应用图标解码失败")
+}
+
+/// 托盘菜单动作。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrayClick {
+    Double,
+    Toggle,
+    Settings,
+    Refresh,
+    Quit,
+}
+
+/// 右键菜单动作（对当前选中的文件生效）。
+#[derive(Debug, Clone)]
+enum MenuAction {
+    Open,
+    OpenLocation,
+    OpenFolderInExplorer,
+    OpenInTerminal,
+    OpenInNotepadPP,
+    BandizipAutoExtract,
+    BandizipCreateZip,
+    EditInPaint,
+    CopyFiles,
+    CopyPath,
+    CopyFileName,
+    CopyFileNameComma,
+    Paste,
+    Recycle,
+    DeletePermanently,
+    Rename,
+    Refresh,
+    AddToStaging,
+    RemoveFromStaging,
+    ClearStaging,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Custom(usize),   // config.toml 里的 [[menu]] 索引
+}
+
+fn is_image_path(path: &str) -> bool {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "ico" | "tif" | "tiff")
+}
+
+fn is_archive_path(path: &str) -> bool {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "xz" | "txz" | "zst"
+            | "iso" | "cab" | "jar" | "apk" | "war" | "ear"
+    )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug)]
+struct PendingAction {
+    kind: MenuAction,
+    /// 执行时用的文件（快照，避免 ui 借用冲突）
+    paths: Vec<String>,
+    /// 重命名用的新名字
+    new_name: String,
+}
+
+struct PasteConflict {
+    folder_idx: usize,
+    paths: Vec<PathBuf>,
+    into: PathBuf,
+    conflicts: Vec<String>,
+}
+
+pub struct FilesApp {
+    cfg: Config,
+    settings: Settings,
+    /// 每个文件夹的文件列表，索引和 settings.folders 对齐
+    lists: Vec<Vec<Entry>>,
+    /// 每个文件夹的多选集合
+    selections: Vec<BTreeSet<usize>>,
+    /// 每个文件夹当前焦点行
+    focused: Vec<Option<usize>>,
+    /// 排序下拉正在编辑的临时值（文件夹索引 -> 规则）
+    sort_edits: Vec<SortRule>,
+    status: String,
+    status_at: Instant,
+    /// 设置面板是否展开
+    show_settings: bool,
+    /// 开机自启状态（以 Windows 注册表 HKCU\...\Run 为准）
+    #[cfg_attr(not(windows), allow(dead_code))]
+    auto_start: bool,
+    /// 添加文件夹 dialog 是否请求
+    pending_add_folder: bool,
+    /// 重命名 dialog：索引（文件夹）+ 新名字
+    rename_folder: Option<usize>,
+    rename_index: Option<usize>,
+    rename_text: String,
+    pending_open_rename: bool,
+    /// 粘贴/拖入同名冲突弹窗
+    paste_conflict: Option<PasteConflict>,
+    pending_open_conflict: bool,
+    /// 待执行的右键/键盘动作，在 ui 外做（避免 ui 借用冲突）
+    pending: Vec<PendingAction>,
+    /// 待写入剪贴板的路径文本（ui.copy_text 只能在 ui() 里调）
+    pending_text: Option<String>,
+    /// 当前正在操作的文件夹索引（快捷键 / 右键用）
+    active_folder: usize,
+    /// 缓存主窗口 HWND，隐藏后仍可用 IsWindowVisible 判定真实状态
+    #[cfg_attr(not(windows), allow(dead_code))]
+    main_hwnd: usize,
+    /// 图标模式右键菜单锚点（每帧用最新 resp 更新，保证菜单能打开也能正常关闭）
+    icon_menu_target: Option<cpui::Response>,
+    /// 显示模式（列表 / 图标），设置面板可切换
+    view_mode: ViewMode,
+    /// 文件夹大小缓存（路径 -> (统计时刻, 字节数)），避免每帧递归扫描
+    folder_sizes: std::collections::HashMap<String, (Instant, u64)>,
+    /// 添加到压缩包弹窗
+    zip_folder: Option<usize>,
+    zip_paths: Vec<String>,
+    zip_text: String,
+    zip_fmt: String,
+    pending_open_zip: bool,
+    /// 系统文件图标缓存（普通文件按扩展名缓存，目录/exe/lnk 等按完整路径缓存）
+    #[cfg_attr(not(windows), allow(dead_code))]
+    sys_icons: std::collections::HashMap<String, Option<cpui::Bitmap>>,
+    /// 底部文件暂存区条目与选择状态
+    staging_entries: Vec<Entry>,
+    staging_sel: BTreeSet<usize>,
+    staging_focused: Option<usize>,
+    staging_active: bool,
+    staging_rect: Option<(f32, f32, f32, f32)>,
+    staging_hover: Option<usize>,
+    staging_menu_target: Option<cpui::Response>,
+    #[cfg(windows)]
+    native: Option<Native>,
+    #[cfg(not(windows))]
+    #[allow(dead_code)]
+    native: Option<()>,
+    waker: Option<Waker>,
+    opened: bool,
+    /// 目录变化监听（Windows 线程往里送）
+    #[cfg(windows)]
+    dir_watcher: Option<win::DirWatcher>,
+    #[cfg(windows)]
+    watched_paths: Vec<String>,
+    #[cfg(not(windows))]
+    #[allow(dead_code)]
+    dir_watcher: Option<()>,
+    last_refresh: Instant,
+    /// 窗口刚显示时应用透明度/层级/边缘缩放（只做一次）
+    #[cfg_attr(not(windows), allow(dead_code))]
+    native_ready: bool,
+    /// 文件区高度：只有一个文件夹时撑满窗口，多个文件夹时沿用原高度。
+    list_height: f32,
+}
+
+#[cfg(windows)]
+fn run_command(cmdline: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let cmd: Vec<u16> = OsStr::new("cmd").encode_wide().chain(std::iter::once(0)).collect();
+    let args: Vec<u16> = OsStr::new(&format!("/c {}", cmdline)).encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        ShellExecuteW(std::ptr::null_mut(), std::ptr::null(), cmd.as_ptr(), args.as_ptr(), std::ptr::null(), 0);
+    }
+}
+
+impl FilesApp {
+    pub fn new(cfg: Config) -> Self {
+        let settings = Settings::load();
+        // 显示模式以 config.json 里记住的为准；config.toml 只提供首次默认值。
+        let view_mode = if settings.view_mode == "icons" { ViewMode::Icons } else { ViewMode::List };
+        let init_status = format!("{} 显示/隐藏；文件夹列表右键可管理", hint(&cfg.hotkey_toggle));
+        #[cfg(windows)]
+        let auto_start = win::is_auto_start_enabled();
+        #[cfg(not(windows))]
+        let auto_start = false;
+        let mut app = Self {
+            cfg,
+            lists: Vec::new(),
+            selections: Vec::new(),
+            focused: Vec::new(),
+            sort_edits: Vec::new(),
+            status: init_status,
+            status_at: Instant::now(),
+            show_settings: false,
+            auto_start,
+            pending_add_folder: false,
+            rename_folder: None,
+            rename_index: None,
+            rename_text: String::new(),
+            pending_open_rename: false,
+            paste_conflict: None,
+            pending_open_conflict: false,
+            zip_folder: None,
+            zip_paths: Vec::new(),
+            zip_text: String::new(),
+            zip_fmt: "zip".into(),
+            pending_open_zip: false,
+            pending: Vec::new(),
+            pending_text: None,
+            active_folder: 0,
+            main_hwnd: 0,
+            icon_menu_target: None,
+            view_mode,
+            folder_sizes: std::collections::HashMap::new(),
+            sys_icons: std::collections::HashMap::new(),
+            staging_entries: Vec::new(),
+            staging_sel: BTreeSet::new(),
+            staging_focused: None,
+            staging_active: false,
+            staging_rect: None,
+            staging_hover: None,
+            staging_menu_target: None,
+            #[cfg(windows)]
+            native: None,
+            #[cfg(not(windows))]
+            native: None,
+            waker: None,
+            opened: false,
+            #[cfg(windows)]
+            dir_watcher: None,
+            #[cfg(windows)]
+            watched_paths: Vec::new(),
+            #[cfg(not(windows))]
+            dir_watcher: None,
+            last_refresh: Instant::now(),
+            native_ready: false,
+            list_height: 180.0,
+            settings,
+        };
+        app.rebuild_lists();
+        app.rebuild_staging();
+        app
+    }
+
+    pub fn shared_options(cfg: &Config) -> Options {
+        Options::new(&cfg.title)
+            .appearance(Appearance::Light)
+            .icon(icon())
+            .app_id("QuickFile")
+            .theme(base_theme(cfg.font_size_px()))
+            .text_scale(TextScale::Fixed(1.0))
+    }
+
+    fn window_options(&self) -> Options {
+        let mut options = Options::new(&self.cfg.title)
+            .size(self.cfg.width, self.cfg.height)
+            .min_size(self.cfg.min_width, self.cfg.min_height)
+            .decorations(false)
+            .always_on_top(self.cfg.topmost())
+            .appearance(Appearance::Light)
+            .icon(icon())
+            .app_id("QuickFile");
+        if let Some((x, y)) = self.settings.window_pos {
+            options = options.position(x, y);
+        }
+        options
+            .theme(base_theme(self.cfg.font_size_px()))
+            .text_scale(TextScale::Fixed(1.0))
+    }
+
+    fn set_status(&mut self, text: impl Into<String>) {
+        self.status = text.into();
+        self.status_at = Instant::now();
+    }
+
+    fn persist(&mut self) { self.settings.save(); }
+
+    /// 按 settings.folders 重建文件列表（启动时 / 添加删除 / 手动刷新）。
+    fn rebuild_lists(&mut self) {
+        let show_hidden = self.cfg.show_hidden;
+        let mut lists = Vec::with_capacity(self.settings.folders.len());
+        let mut selections = Vec::with_capacity(self.settings.folders.len());
+        let mut focused = Vec::with_capacity(self.settings.folders.len());
+        let mut edits = Vec::with_capacity(self.settings.folders.len());
+        for folder in &self.settings.folders {
+            let mut entries = if folder_available(folder) {
+                read_dir(std::path::Path::new(&folder.current), show_hidden).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            sort_entries(&mut entries, &folder.sort);
+            lists.push(entries);
+            selections.push(BTreeSet::new());
+            focused.push(None);
+            edits.push(folder.sort);
+        }
+        self.lists = lists;
+        self.selections = selections;
+        self.focused = focused;
+        self.sort_edits = edits;
+        for i in 0..self.lists.len() { self.filter_hidden(i); }
+        self.rebuild_staging();
+    }
+
+    /// 同步暂存区条目：原文件在磁盘上被删时自动移除，并保留有效选中状态。
+    fn rebuild_staging(&mut self) {
+        let prev_names: Vec<String> = self.staging_sel.iter()
+            .filter_map(|&idx| self.staging_entries.get(idx).map(|e| e.path.to_string_lossy().into_owned()))
+            .collect();
+        if self.settings.prune_staging() {
+            self.persist();
+        }
+        let mut entries = Vec::with_capacity(self.settings.staging.len());
+        for raw in &self.settings.staging {
+            let p = PathBuf::from(raw);
+            let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+            let name = p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| raw.clone());
+            let modified = meta.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            entries.push(Entry {
+                name,
+                path: p,
+                is_dir: meta.is_dir(),
+                modified,
+                size: if meta.is_file() { meta.len() } else { 0 },
+                hidden: false,
+            });
+        }
+        self.staging_entries = entries;
+        self.staging_sel.clear();
+        for (idx, e) in self.staging_entries.iter().enumerate() {
+            let full = e.path.to_string_lossy();
+            if prev_names.iter().any(|p| p == full.as_ref()) {
+                self.staging_sel.insert(idx);
+            }
+        }
+        if self.staging_entries.is_empty() {
+            self.staging_focused = None;
+        }
+    }
+
+    fn staging_selected_paths(&self) -> Vec<String> {
+        self.staging_sel.iter()
+            .filter_map(|&idx| self.staging_entries.get(idx))
+            .map(|e| e.path.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn add_to_staging(&mut self, paths: &[PathBuf]) {
+        let n = self.settings.add_staging(paths);
+        if n > 0 {
+            self.persist();
+            self.rebuild_staging();
+            self.set_status(format!("已暂存 {n} 项（仅保存快链）"));
+        } else {
+            self.set_status("所选文件已在暂存区中");
+        }
+    }
+
+    fn refresh_one(&mut self, i: usize) {
+        let Some(folder) = self.settings.folders.get(i) else { return };
+        // 替换列表前先记下旧选中项的名字，排序/刷新后用名字找回对应行。
+        let prev_names: Vec<String> = self.selections.get(i)
+            .map(|sel| {
+                let old = self.lists.get(i);
+                sel.iter().filter_map(|&idx| old.and_then(|l| l.get(idx)).map(|e| e.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut entries = if folder_available(folder) {
+            read_dir(std::path::Path::new(&folder.current), self.cfg.show_hidden).unwrap_or_default()
+        } else { Vec::new() };
+        sort_entries(&mut entries, &folder.sort);
+        if let Some(list) = self.lists.get_mut(i) { *list = entries; }
+        // 不再无条件清空选择：按名字找回之前的选中项；文件被删/改名则自然消失。
+        if let (Some(sel), Some(list)) = (self.selections.get_mut(i), self.lists.get(i)) {
+            sel.clear();
+            for (idx, e) in list.iter().enumerate() {
+                if prev_names.contains(&e.name) { sel.insert(idx); }
+            }
+        }
+        self.last_refresh = Instant::now();
+    }
+
+    /// 返回当前文件夹的上一层（到配置的根文件夹为止）。
+    fn go_up(&mut self, i: usize) {
+        let Some(folder) = self.settings.folders.get(i) else { return };
+        let current = folder.current.clone();
+        let root = folder.path.clone();
+        let current_p = std::path::Path::new(&current);
+        if current_p == std::path::Path::new(&root) { return; }
+        if let Some(parent) = current_p.parent() {
+            if let Some(sel) = self.selections.get_mut(i) { sel.clear(); }
+            if let Some(f) = self.focused.get_mut(i) { *f = None; }
+            if let Some(folder) = self.settings.folders.get_mut(i) {
+                folder.current = parent.to_string_lossy().replace('\\', "/");
+            }
+            self.persist();
+            self.refresh_one(i);
+        }
+    }
+
+    /// 按 Windows 文件属性过滤隐藏/系统项。默认显示，关掉时才过滤。
+    #[cfg(windows)]
+    fn filter_hidden(&mut self, i: usize) {
+        if self.cfg.show_hidden { return; }
+        if let Some(list) = self.lists.get_mut(i) {
+            list.retain(|e| {
+                let (hidden, system) = win::hidden_flags(std::path::Path::new(&e.path));
+                !hidden && !system && !e.hidden
+            });
+        }
+    }
+    #[cfg(not(windows))]
+    fn filter_hidden(&mut self, _i: usize) {}
+
+    /// 当前文件夹里有选中的文件（用于右键菜单判断是否启用动作）。
+    fn selected_paths(&self, i: usize) -> Vec<String> {
+        let Some(list) = self.lists.get(i) else { return vec![] };
+        let Some(sel) = self.selections.get(i) else { return vec![] };
+        sel.iter().filter_map(|&idx| list.get(idx))
+            .map(|e| e.path.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn queue_action(&mut self, i: usize, kind: MenuAction, new_name: String) {
+        let mut paths = if matches!(kind, MenuAction::RemoveFromStaging) {
+            self.staging_selected_paths()
+        } else {
+            self.selected_paths(i)
+        };
+        if paths.is_empty() && matches!(kind, MenuAction::OpenInTerminal) {
+            if let Some(f) = self.settings.folders.get(i) {
+                paths.push(f.current.clone());
+            }
+        }
+        if paths.is_empty() && !matches!(kind, MenuAction::Refresh | MenuAction::Paste | MenuAction::ClearStaging) {
+            self.set_status("先选中文件或文件夹");
+            return;
+        }
+        self.pending.push(PendingAction { kind, paths, new_name });
+    }
+
+    fn queue_staging_action(&mut self, kind: MenuAction) {
+        let paths = self.staging_selected_paths();
+        if paths.is_empty() && !matches!(kind, MenuAction::ClearStaging) {
+            self.set_status("先选中暂存区条目");
+            return;
+        }
+        self.pending.push(PendingAction { kind, paths, new_name: String::new() });
+    }
+
+    /// 将一批外部文件导入到第 `i` 个文件夹的当前目录；若有同名文件则弹出覆盖/重命名提示。
+    fn start_import(&mut self, i: usize, paths: Vec<PathBuf>) {
+        let Some(folder) = self.settings.folders.get(i) else { return };
+        let into = PathBuf::from(&folder.current);
+        let alias = folder.alias.clone();
+        let conflicts = find_conflicts(&paths, &into);
+        if conflicts.is_empty() {
+            let n = import_dropped(&paths, &into, false);
+            if n > 0 {
+                self.set_status(format!("已导入 {n} 项到 {alias}"));
+                self.refresh_one(i);
+            } else {
+                self.set_status("导入失败：目标目录不可写或文件被占用");
+            }
+        } else {
+            self.paste_conflict = Some(PasteConflict { folder_idx: i, paths, into, conflicts });
+            self.pending_open_conflict = true;
+        }
+    }
+
+    /// 在资源管理器中打开指定路径（非 Windows 平台只给出提示）。
+    fn queue_open_in_explorer(&mut self, path: &str) {
+        #[cfg(windows)]
+        self.pending.push(PendingAction {
+            kind: MenuAction::OpenFolderInExplorer,
+            paths: vec![path.to_string()],
+            new_name: String::new(),
+        });
+        #[cfg(not(windows))]
+        self.set_status(format!("资源管理器打开：{path}"));
+    }
+
+    /// ui 外执行 Ctrl+C / Ctrl+Shift+C / 删除 / 重命名 / 右键动作。
+    fn run_actions(&mut self) {
+        let actions = std::mem::take(&mut self.pending);
+        #[cfg(windows)]
+        for action in actions {
+            match action.kind {
+                MenuAction::Open => {
+                    if let Some(p) = action.paths.first() { win::shell_open(p); }
+                }
+                MenuAction::OpenLocation => {
+                    if let Some(p) = action.paths.first() { win::open_location(p); }
+                }
+                MenuAction::OpenFolderInExplorer => {
+                    if let Some(p) = action.paths.first() {
+                        if std::path::Path::new(p).is_dir() {
+                            win::shell_open(p);
+                        } else {
+                            win::open_location(p);
+                        }
+                    }
+                }
+                MenuAction::OpenInTerminal => {
+                    if let Some(p) = action.paths.first() {
+                        let path = std::path::Path::new(p);
+                        let dir = if path.is_dir() {
+                            p.clone()
+                        } else {
+                            path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|| p.clone())
+                        };
+                        win::open_powershell(&dir);
+                    }
+                }
+                MenuAction::OpenInNotepadPP => {
+                    for p in &action.paths {
+                        if !std::path::Path::new(p).is_dir() {
+                            win::open_with_app(&self.cfg.notepadpp, p);
+                        }
+                    }
+                }
+                MenuAction::BandizipAutoExtract => {
+                    let archives: Vec<String> = action.paths.iter()
+                        .filter(|p| !std::path::Path::new(p).is_dir() && is_archive_path(p))
+                        .map(|p| format!("\"{}\"", p.replace('/', "\\")))
+                        .collect();
+                    if !archives.is_empty() {
+                        let args = format!("bx -target:auto {}", archives.join(" "));
+                        win::open_with_args(&self.cfg.bandizip, &args);
+                    }
+                }
+                MenuAction::BandizipCreateZip => {
+                    let out = action.new_name.trim();
+                    if !out.is_empty() && !action.paths.is_empty() {
+                        let ext = std::path::Path::new(out)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("zip")
+                            .to_ascii_lowercase();
+                        let fmt = if ext == "tgz" { "tgz" } else { ext.as_str() };
+                        let inputs: Vec<String> = action.paths.iter()
+                            .map(|p| format!("\"{}\"", p.replace('/', "\\")))
+                            .collect();
+                        let args = format!("c -fmt:{fmt} \"{}\" {}", out.replace('/', "\\"), inputs.join(" "));
+                        win::open_with_args(&self.cfg.bandizip, &args);
+                        self.set_status(format!("正在打包为 .{ext}..."));
+                    }
+                }
+                MenuAction::EditInPaint => {
+                    if let Some(p) = action.paths.first() { win::edit_in_paint(p); }
+                }
+                MenuAction::AddToStaging => {
+                    let pbufs: Vec<PathBuf> = action.paths.into_iter().map(PathBuf::from).collect();
+                    self.add_to_staging(&pbufs);
+                }
+                MenuAction::RemoveFromStaging => {
+                    let sel = std::mem::take(&mut self.staging_sel);
+                    self.settings.remove_staging_indices(&sel);
+                    self.staging_focused = None;
+                    self.persist();
+                    self.rebuild_staging();
+                    self.set_status("已从暂存区移除（原文件未改动）");
+                }
+                MenuAction::ClearStaging => {
+                    self.settings.staging.clear();
+                    self.staging_sel.clear();
+                    self.staging_focused = None;
+                    self.persist();
+                    self.rebuild_staging();
+                    self.set_status("已清空暂存区");
+                }
+                MenuAction::CopyFiles => {
+                    if win::copy_files(&action.paths) {
+                        self.set_status(format!("已复制 {} 个文件（可粘贴到资源管理器）", action.paths.len()));
+                    } else {
+                        self.set_status("复制文件失败");
+                    }
+                }
+                MenuAction::CopyPath => {
+                    // CPUI 的剪贴板需要 Ui，只能在 ui() 里 copy_text；转由 pending_text 处理。
+                    self.pending_text = Some(action.paths.join("\n"));
+                }
+                MenuAction::CopyFileName | MenuAction::CopyFileNameComma => {
+                    let sep = if matches!(action.kind, MenuAction::CopyFileNameComma) { "," } else { "\n" };
+                    let names: Vec<String> = action.paths.iter()
+                        .filter_map(|p| std::path::Path::new(p).file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .collect();
+                    self.pending_text = Some(names.join(sep));
+                }
+                MenuAction::Paste => {
+                    let clip = win::clipboard_files();
+                    if clip.is_empty() {
+                        self.set_status("剪贴板里没有可粘贴的文件");
+                    } else {
+                        let paths: Vec<PathBuf> = clip.into_iter().map(PathBuf::from).collect();
+                        self.start_import(self.active_folder, paths);
+                    }
+                }
+                MenuAction::Recycle => {
+                    if win::recycle(&action.paths) {
+                        self.set_status(format!("已删除 {} 项到回收站", action.paths.len()));
+                        self.rebuild_lists();
+                    } else {
+                        self.set_status("删除失败或已取消");
+                    }
+                }
+                MenuAction::DeletePermanently => {
+                    if win::delete_permanently(&action.paths) {
+                        self.set_status(format!("已彻底删除 {} 项", action.paths.len()));
+                        self.rebuild_lists();
+                    } else {
+                        self.set_status("已取消或删除失败");
+                    }
+                }
+                MenuAction::Rename => {
+                    let Some(old) = action.paths.first() else { continue };
+                    let new = action.new_name.trim();
+                    if new.is_empty() { continue; }
+                    let parent = PathBuf::from(old).parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                    let to = parent.join(new);
+                    match std::fs::rename(old, &to) {
+                        Ok(_) => { self.set_status(format!("已重命名为 {new}")); self.rebuild_lists(); }
+                        Err(e) => self.set_status(format!("重命名失败：{e}")),
+                    }
+                }
+                MenuAction::Refresh => self.rebuild_lists(),
+                MenuAction::Custom(idx) => {
+                    if let Some(cmd) = self.cfg.menu.get(idx) {
+                        let already_quoted = cmd.command.contains("\"%1\"") || cmd.command.contains("'%1'");
+                        for p in &action.paths {
+                            let win_p = p.replace('/', "\\");
+                            let arg = if already_quoted { win_p } else { format!("\"{win_p}\"") };
+                            let cmdline = cmd.command.replace("%1", &arg);
+                            run_command(&cmdline);
+                        }
+                        self.set_status(format!("已执行「{}」×{}", cmd.label, action.paths.len()));
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        for _ in actions {
+            self.set_status("文件操作仅在 Windows 可用");
+        }
+    }
+
+
+    /// 文件夹大小缓存：每 5 秒最多重算一次，避免每帧递归扫描。
+    fn folder_size(&mut self, path: &str) -> u64 {
+        let now = Instant::now();
+        if let Some((at, bytes)) = self.folder_sizes.get(path) {
+            if now.duration_since(*at) < Duration::from_secs(5) { return *bytes; }
+        }
+        let bytes = dir_size(std::path::Path::new(path));
+        self.folder_sizes.insert(path.to_string(), (now, bytes));
+        bytes
+    }
+
+    /// 获取条目对应的 Windows 资源管理器图标位图（开启 system_icons 时惰性提取并缓存）。
+    #[cfg(windows)]
+    fn sys_icon(&mut self, e: &Entry) -> Option<cpui::Bitmap> {
+        if !self.cfg.system_icons {
+            return None;
+        }
+        let ext = e.path.extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let per_file = e.is_dir
+            || ext.is_empty()
+            || matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url" | "cur" | "ani" | "scr");
+        let key = if per_file {
+            e.path.to_string_lossy().into_owned()
+        } else {
+            format!("ext:{ext}")
+        };
+        if let Some(cached) = self.sys_icons.get(&key) {
+            return cached.clone();
+        }
+        let bmp = win::shell_icon_rgba(&e.path.to_string_lossy())
+            .and_then(|(w, h, rgba)| cpui::Bitmap::from_rgba(w, h, rgba));
+        self.sys_icons.insert(key, bmp.clone());
+        bmp
+    }
+    #[cfg(not(windows))]
+    fn sys_icon(&mut self, _e: &Entry) -> Option<cpui::Bitmap> { None }
+
+    fn open_zip_dialog_paths(&mut self, i: usize, paths: Vec<String>) {
+        if paths.is_empty() {
+            self.set_status("先选中文件或文件夹");
+            return;
+        }
+        let default_name = if paths.len() == 1 {
+            let p = std::path::Path::new(&paths[0]);
+            let base = if p.is_dir() {
+                p.file_name()
+            } else {
+                p.file_stem().or_else(|| p.file_name())
+            };
+            base.map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "archive".into())
+        } else {
+            let parent = self.settings.folders.get(i)
+                .map(|f| PathBuf::from(&f.current))
+                .or_else(|| std::path::Path::new(&paths[0]).parent().map(|d| d.to_path_buf()));
+            parent
+                .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "archive".into())
+        };
+        self.zip_folder = Some(i);
+        self.zip_paths = paths;
+        self.zip_text = default_name;
+        self.pending_open_zip = true;
+    }
+
+    fn open_zip_dialog(&mut self, i: usize) {
+        let paths = self.selected_paths(i);
+        self.open_zip_dialog_paths(i, paths);
+    }
+
+    fn panel(&mut self, ui: &mut Ui<'_>) {
+        // 外部文件拖入：落到底部暂存区则只保存快链，落到上方文件夹区则复制文件。
+        // 外部 OLE 拖放时 winit 不一定先触发 CursorMoved，用 Win32 实时光标坐标兜底判断落点。
+        let dropped = ui.dropped_files().to_vec();
+        if !dropped.is_empty() {
+            #[cfg(windows)]
+            let pointer_pos = win::cursor_client_logical(self.main_hwnd)
+                .or(ui.input().pointer);
+            #[cfg(not(windows))]
+            let pointer_pos = ui.input().pointer;
+            let over_staging = match (pointer_pos, self.staging_rect) {
+                (Some((px, py)), Some((rx, ry, rw, rh))) => {
+                    px >= rx && px <= rx + rw && py >= ry && py <= ry + rh
+                }
+                _ => false,
+            };
+            if over_staging {
+                self.add_to_staging(&dropped);
+            } else {
+                self.start_import(self.active_folder, dropped);
+            }
+        }
+        // 拖入提示用状态文字，避免和 widget tooltip 抢同一个浮层。
+        if ui.files_hovering() {
+            self.set_status("松开鼠标，把文件复制到当前文件夹");
+        }
+
+        let p = self.cfg.padding;
+        // 收集文件区的逻辑矩形，供窗口子类判断「从文件区开始拖动」。
+        let mut drag_zones: Vec<(f32, f32, f32, f32)> = Vec::new();
+        // padding 是窗口整体边距：把整个内容包一层，四边都留白，不再顶到边框。
+        ui.column().w_fill().fill().p(p).gap(6).children(|ui| {
+            // 顶部标题栏（拖整个窗口）+ 导航/刷新/添加/切换视图/设置/关闭放一行。
+            ui.row().w_fill().gap(6).children(|ui| {
+            {
+                let bar = ui.row().gap(6).drag_window().children(|ui| {
+                    ui.icon(IconName::Folders).text_color(Color::hex(0x2563eb));
+                    ui.title(&self.cfg.title).text_size(14);
+                });
+                let _ = bar;
+            }
+            ui.spacer();
+            if ui.button("").icon(IconName::ArrowLeft).icon_only().small()
+                .tooltip("返回上一层").clicked()
+            {
+                self.go_up(self.active_folder);
+            }
+            if ui.button("").icon(IconName::Refresh).icon_only().small()
+                .tooltip("刷新").clicked()
+            {
+                self.rebuild_lists();
+            }
+            if ui.button("").icon(IconName::FolderPlus).icon_only().small()
+                .tooltip("添加文件夹").clicked()
+            {
+                self.pending_add_folder = true;
+            }
+            let mode_label = if self.view_mode == ViewMode::Icons { "列表模式" } else { "图标模式" };
+            let mode_icon = if self.view_mode == ViewMode::Icons { IconName::List } else { IconName::Modules };
+            if ui.button("").icon(mode_icon).icon_only().small()
+                .tooltip(mode_label).clicked()
+            {
+                self.view_mode = match self.view_mode {
+                    ViewMode::List => ViewMode::Icons,
+                    ViewMode::Icons => ViewMode::List,
+                };
+                self.settings.view_mode = if self.view_mode == ViewMode::Icons { "icons" } else { "list" }.into();
+                self.persist();
+            }
+            if ui.button("").icon(if self.show_settings { IconName::Close } else { IconName::Settings })
+                .icon_only().small().tooltip("设置").clicked()
+            {
+                self.show_settings = !self.show_settings;
+                #[cfg(windows)]
+                if self.show_settings {
+                    self.auto_start = win::is_auto_start_enabled();
+                }
+            }
+            // 右上角关闭：隐藏到托盘，不退出程序（全局热键 / 托盘可再呼出）。
+            if ui.button("").icon(IconName::Close).icon_only().small().danger()
+                .tooltip("关闭窗口（隐藏到托盘）").clicked()
+            {
+                ui.hide_window();
+                self.settings.window_visible = false;
+                self.persist();
+            }
+            });
+        let age = self.status_at.elapsed();
+        let color = if age.as_secs() < 4 { Color::hex(0x2563eb) } else { Color::hex(0x9ca3af) };
+        ui.text(&self.status).text_sm().text_color(color);
+
+        ui.scroll().fill().gap(8.0).children(|ui| {
+            if self.show_settings {
+                ui.with_theme(base_theme(13), |ui| {
+                    self.settings_panel(ui);
+                });
+            }
+
+            if self.settings.folders.is_empty() {
+                ui.card().p(20.0).children(|ui| {
+                    ui.heading("还没有文件夹");
+                    ui.text("点上面的「添加文件夹」开始").muted();
+                });
+            }
+
+            let count = self.settings.folders.len();
+            for i in 0..count {
+                let available = folder_available(&self.settings.folders[i]);
+                let alias = self.settings.folders[i].alias.clone();
+                let path = self.settings.folders[i].current.clone();
+                let count = self.lists.get(i).map_or(0, |l| l.len());
+                ui.card().p(8.0).gap(6.0).children(|ui| {
+                    // ---- 一行显示：别名(数量) + 路径(tooltip) + 排序字段/顺序 + 操作按钮 ----
+                    // 文件夹名只显示一次：别名旁的淡色路径简写直接删掉，tooltip 改挂在别名上。
+                    ui.row().w_fill().gap(6.0).children(|ui| {
+                        let label = format!("{alias} ({count})");
+                        let root = self.settings.folders.get(i).map(|f| f.path.clone()).unwrap_or_else(|| path.clone());
+                        let tip = if !available {
+                            format!("{root}（路径失效，已跳过）")
+                        } else if root == path {
+                            root.clone()
+                        } else {
+                            format!("{root}\n当前：{path}")
+                        };
+                        // 用明确的容器 response 挂 tooltip（和按钮 tooltip 同一套机制），
+                        // 悬停文件夹标题就显示完整路径。
+                        let (_, title_resp) = ui.row().children_with_response(|ui| {
+                            ui.text(&label);
+                        });
+                        ui.tooltip(&title_resp, &tip);
+                        ui.spacer();
+                        // 排序字段 + 正序/倒序（「排序」两字删除；字段标签本身已够清晰）。
+                        let mut rule = self.sort_edits.get(i).copied().unwrap_or_default();
+                        let options: Vec<(SortKey, &'static str)> = SortRule::ALL.iter()
+                            .map(|(label, key)| (*key, *label)).collect();
+                        if ui.select(&mut rule.key, &options).small().w(74).changed() {
+                            if let Some(slot) = self.sort_edits.get_mut(i) { *slot = rule; }
+                            if let Some(folder) = self.settings.folders.get_mut(i) { folder.sort.key = rule.key; }
+                            self.persist();
+                            self.refresh_one(i);
+                        }
+                        let orders = [(SortOrder::Asc, "正序"), (SortOrder::Desc, "倒序")];
+                        if ui.select(&mut rule.order, &orders).small().w(74).changed() {
+                            if let Some(slot) = self.sort_edits.get_mut(i) { *slot = rule; }
+                            if let Some(folder) = self.settings.folders.get_mut(i) { folder.sort.order = rule.order; }
+                            self.persist();
+                            self.refresh_one(i);
+                        }
+                        // 「在资源管理器中打开」优先打开当前选中的项；没选中就打开添加的根文件夹。
+                        let selected = self.selected_paths(i);
+                        let explorer_target = selected.first().cloned().unwrap_or_else(|| {
+                            self.settings.folders.get(i).map(|f| f.path.clone()).unwrap_or(path.clone())
+                        });
+                        if ui.button("").icon(IconName::FolderOpen).icon_only().small()
+                            .tooltip("在资源管理器中打开").clicked()
+                        {
+                            self.queue_open_in_explorer(&explorer_target);
+                        }
+                        if ui.button("").icon(IconName::ArrowUp).icon_only().small()
+                            .tooltip("上移").clicked()
+                        {
+                            if self.settings.move_folder(i, true) { self.persist(); self.rebuild_lists(); }
+                        }
+                        if ui.button("").icon(IconName::ArrowDown).icon_only().small()
+                            .tooltip("下移").clicked()
+                        {
+                            if self.settings.move_folder(i, false) { self.persist(); self.rebuild_lists(); }
+                        }
+                        if ui.button("").icon(IconName::Trash).icon_only().small().danger()
+                            .tooltip("移除文件夹").clicked()
+                        {
+                            // 只移除配置，不删磁盘文件。
+                            self.settings.folders.remove(i);
+                            self.persist();
+                            self.rebuild_lists();
+                            return;
+                        }
+                    });
+
+                    // ---- 文件区：列表模式用 CPUI table；图标模式用 flow 网格 ----
+                    if available {
+                        match self.view_mode {
+                            ViewMode::List => self.list_view(ui, i, &mut drag_zones),
+                            ViewMode::Icons => self.icons_view(ui, i, &mut drag_zones),
+                        }
+                    } else {
+                        ui.text("（目录不存在，已跳过）").muted();
+                    }
+                });
+            }
+        });
+        self.staging_panel(ui, &mut drag_zones);
+        }); // 窗口整体 padding
+        #[cfg(windows)]
+        win::set_drag_zones(drag_zones);
+
+        // 重命名 dialog（右键/F2 快捷键触发）。
+        if self.pending_open_rename {
+            self.pending_open_rename = false;
+            ui.open_dialog("rename");
+        }
+        if self.rename_folder.is_some() {
+            let mut commit = false;
+            let mut cancel = false;
+            ui.dialog("rename").title("重命名").children(|ui| {
+                let inp = ui.text_input(&mut self.rename_text).autofocus();
+                if inp.submitted() { commit = true; }
+                ui.row().gap(8).children(|ui| {
+                    if ui.button("确定").primary().clicked() { commit = true; }
+                    if ui.button("取消").clicked() { cancel = true; }
+                });
+            });
+            if commit || cancel {
+                ui.close_dialog("rename");
+                let fi = self.rename_folder.take().unwrap_or(0);
+                if commit {
+                    self.queue_action(fi, MenuAction::Rename, self.rename_text.clone());
+                }
+                self.rename_index = None;
+                self.rename_text.clear();
+            }
+        }
+
+        // 粘贴/拖入同名文件冲突确认弹窗。
+        if self.pending_open_conflict {
+            self.pending_open_conflict = false;
+            ui.open_dialog("paste-conflict");
+        }
+        if let Some(c) = &self.paste_conflict {
+            let preview = if c.conflicts.len() <= 3 {
+                c.conflicts.join("、")
+            } else {
+                format!("{} 等 {} 项", c.conflicts[..3].join("、"), c.conflicts.len())
+            };
+            let mut choice: Option<Option<bool>> = None; // Some(true)=覆盖, Some(false)=重命名, None=取消
+            ui.dialog("paste-conflict").title("发现同名文件").children(|ui| {
+                ui.text(format!("目标目录已存在：{preview}"));
+                ui.text("请选择处理方式：").text_sm().muted();
+                ui.row().gap(8).children(|ui| {
+                    if ui.button("覆盖").danger().clicked() { choice = Some(Some(true)); }
+                    if ui.button("重命名").primary().clicked() { choice = Some(Some(false)); }
+                    if ui.button("取消").clicked() { choice = Some(None); }
+                });
+            });
+            if let Some(act) = choice {
+                ui.close_dialog("paste-conflict");
+                if let Some(c) = self.paste_conflict.take() {
+                    if let Some(overwrite) = act {
+                        let n = import_dropped(&c.paths, &c.into, overwrite);
+                        self.set_status(if overwrite {
+                            format!("已覆盖导入 {n} 项")
+                        } else {
+                            format!("已重命名导入 {n} 项")
+                        });
+                        self.refresh_one(c.folder_idx);
+                    } else {
+                        self.set_status("已取消导入");
+                    }
+                }
+            }
+        }
+
+        // 添加到压缩包弹窗。
+        if self.pending_open_zip {
+            self.pending_open_zip = false;
+            ui.open_dialog("zip-create");
+        }
+        if self.zip_folder.is_some() {
+            let mut commit = false;
+            let mut cancel = false;
+            let fmts: Vec<(String, &'static str)> = vec![
+                ("zip".into(), ".zip"),
+                ("7z".into(), ".7z"),
+                ("tar".into(), ".tar"),
+                ("tgz".into(), ".tgz"),
+            ];
+            ui.dialog("zip-create").title("添加到压缩包").children(|ui| {
+                ui.row().gap(6).items_center().children(|ui| {
+                    let inp = ui.text_input(&mut self.zip_text).w(236).autofocus();
+                    if inp.submitted() { commit = true; }
+                    ui.select(&mut self.zip_fmt, &fmts).small().w(68);
+                });
+                ui.row().gap(8).children(|ui| {
+                    if ui.button("确定").primary().clicked() { commit = true; }
+                    if ui.button("取消").clicked() { cancel = true; }
+                });
+            });
+            if commit || cancel {
+                ui.close_dialog("zip-create");
+                let fi = self.zip_folder.take().unwrap_or(0);
+                let paths = std::mem::take(&mut self.zip_paths);
+                if commit {
+                    let raw = self.zip_text.trim();
+                    if !raw.is_empty() && !paths.is_empty() {
+                        let ext = if self.zip_fmt.is_empty() { "zip" } else { self.zip_fmt.as_str() };
+                        let suffix = format!(".{ext}");
+                        let file_name = if raw.to_ascii_lowercase().ends_with(&suffix) {
+                            raw.to_string()
+                        } else {
+                            format!("{raw}{suffix}")
+                        };
+                        let parent = self.settings.folders.get(fi)
+                            .map(|f| PathBuf::from(&f.current))
+                            .unwrap_or_else(|| PathBuf::from(&paths[0]).parent().unwrap_or(std::path::Path::new(".")).to_path_buf());
+                        let out_path = parent.join(file_name).to_string_lossy().into_owned();
+                        self.pending.push(PendingAction {
+                            kind: MenuAction::BandizipCreateZip,
+                            paths,
+                            new_name: out_path,
+                        });
+                    }
+                }
+                self.zip_text.clear();
+            }
+        }
+
+        if self.pending_add_folder {
+            self.pending_add_folder = false;
+            ui.show_file_dialog("add-folder", cpui::FileDialog::open_folder().title("选择文件夹"));
+        }
+        if let Some(paths) = ui.file_dialog_result("add-folder") {
+            if let Some(p) = paths.first() {
+                if self.settings.add_folder(p.clone()) {
+                    self.persist();
+                    self.rebuild_lists();
+                    self.set_status(format!("已添加：{}", p.display()));
+                } else {
+                    self.set_status("该文件夹已存在");
+                }
+            }
+        }
+    }
+
+    /// 列表模式：CPUI 原生多选表格（Ctrl / Shift / Ctrl+A）。
+    fn list_view(&mut self, ui: &mut Ui<'_>, i: usize, drag_zones: &mut Vec<(f32, f32, f32, f32)>) {
+        let (win_w, win_h) = ui.window_size();
+        let name_col_w = (win_w - self.cfg.padding * 2.0 - 16.0 - 82.0 - 44.0 - 40.0).max(40.0);
+        let columns = [
+            cpui::TableColumn::new("名称").w_fill().sortable(),
+            cpui::TableColumn::new("时间").w(82).sortable(),
+            cpui::TableColumn::new("大小").w(44).sortable(),
+        ];
+        let cur_sort = self.settings.folders.get(i).map(|f| f.sort).unwrap_or_default();
+        let mut table_sort = match cur_sort.key {
+            SortKey::Name => Some(0usize),
+            SortKey::Modified => Some(1usize),
+            SortKey::Size => Some(2usize),
+            SortKey::Kind => None,
+        }.map(|col| match cur_sort.order {
+            SortOrder::Asc => cpui::Sort::ascending(col),
+            SortOrder::Desc => cpui::Sort::descending(col),
+        });
+        // 只有一个文件夹时文件区撑满剩余高度；多个文件夹时沿用固定高度。
+        let height = if self.settings.folders.len() == 1 {
+            (win_h - 120.0).max(160.0)
+        } else {
+            self.list_height
+        };
+        let list = self.lists.get(i).cloned().unwrap_or_default();
+        // show_folder_size 时，预先算好「列表里每个文件夹条目」自己的大小（有 5 秒缓存），
+        // 避免在 table 闭这里面再借 self。目录文件夹才递归统计，文件用自身长度。
+        let dir_sizes: Vec<Option<String>> = if self.cfg.show_folder_size {
+            list.iter().map(|e| {
+                if e.is_dir {
+                    Some(format_size(self.folder_size(&e.path.to_string_lossy())))
+                } else {
+                    None
+                }
+            }).collect()
+        } else {
+            vec![None; list.len()]
+        };
+        let row_icons: Vec<Option<cpui::Bitmap>> = list.iter().map(|e| self.sys_icon(e)).collect();
+        let selected = self.selections.get_mut(i);
+        let focused = self.focused.get_mut(i);
+        let mut double = None;
+        let mut secondary = false;
+        let mut menu_outcome: Option<(MenuAction, Option<usize>)> = None;
+        let mut empty_right_click = false;
+        let mut table_active = false;
+        let mut sort_update: Option<SortRule> = None;
+        if let (Some(selected), Some(focused)) = (selected, focused) {
+            let table = ui.table(&columns, list.len())
+                .row_height(22)
+                .h(height)
+                .selected(focused)
+                .selection(selected)
+                .sort(&mut table_sort)
+                .show(|row, idx| {
+                    let e = &list[idx];
+                    // 仅当文件名超出列宽可能被截断时才悬停显示完整路径，未超出时不弹 tooltip。
+                    let est_w: f32 = e.name.chars().map(|c| if c.is_ascii() { 6.6 } else { 12.6 }).sum();
+                    if est_w > name_col_w {
+                        row.tooltip(&e.path.to_string_lossy());
+                    }
+                    let sys_bmp = row_icons.get(idx).and_then(|o| o.as_ref());
+                    row.cell(|ui| {
+                        if let Some(bmp) = sys_bmp {
+                            ui.image(bmp).w(16).h(16);
+                        } else {
+                            ui.icon(icon_of(e)).text_color(if e.is_dir {
+                                Color::hex(0x2563eb)
+                            } else {
+                                Color::hex(0x6b7280)
+                            });
+                        }
+                        ui.container(cpui::Style::row().w(2)).children(|_| {});
+                        ui.text(&e.name);
+                    });
+                    row.text(fmt_mtime(e.modified));
+                    // 文件夹显示它自己的递归大小（不是根目录总大小），文件显示自身长度。
+                    let size = if e.is_dir {
+                        dir_sizes.get(idx).cloned().flatten().unwrap_or_default()
+                    } else {
+                        format_size(e.size)
+                    };
+                    row.text(size).muted();
+                });
+            double = table.activated();
+            if table.sort_changed() {
+                sort_update = Some(match table_sort {
+                    Some(s) => {
+                        let key = match s.column {
+                            0 => SortKey::Name,
+                            1 => SortKey::Modified,
+                            _ => SortKey::Size,
+                        };
+                        let order = match s.direction {
+                            cpui::SortDirection::Ascending => SortOrder::Asc,
+                            cpui::SortDirection::Descending => SortOrder::Desc,
+                        };
+                        SortRule { key, order }
+                    }
+                    // 第三次点击若被 cpui 置为 None，直接翻回正序，保证始终在正序/倒序间切换。
+                    None => SortRule { key: cur_sort.key, order: SortOrder::Asc },
+                });
+            }
+            let resp = table.response();
+            #[cfg(windows)]
+            {
+                let r = resp.rect();
+                drag_zones.push((r.x, r.y, r.w, r.h));
+            }
+            secondary = resp.secondary_clicked();
+            table_active = resp.hovered() || resp.focused() || resp.changed();
+            empty_right_click = secondary && selected.is_empty();
+            let selected_first = selected.iter().next().copied();
+            // context_menu 必须每帧声明：菜单展开后靠内部状态记住，只在点击帧声明会立刻消失。
+            let first_entry = selected_first.and_then(|idx| list.get(idx));
+            let first_is_file = first_entry.is_some_and(|e| !e.is_dir);
+            let first_is_img = first_entry
+                .is_some_and(|e| !e.is_dir && is_image_path(&e.path.to_string_lossy()));
+            let first_is_archive = first_entry
+                .is_some_and(|e| !e.is_dir && is_archive_path(&e.path.to_string_lossy()));
+            let show_npp = first_is_file && !self.cfg.notepadpp.trim().is_empty();
+            let show_bz = first_is_archive && !self.cfg.bandizip.trim().is_empty();
+            let mut picked: Option<MenuAction> = None;
+            ui.with_theme(menu_theme(), |ui| {
+                ui.context_menu(&table.response()).children(|ui| {
+                    if ui.menu_item("打开").icon(IconName::ExternalLink).clicked() {
+                        picked = Some(MenuAction::Open);
+                    }
+                    if ui.menu_item("打开文件位置").icon(IconName::FolderOpen).clicked() {
+                        picked = Some(MenuAction::OpenLocation);
+                    }
+                    if ui.menu_item("在终端打开").icon(IconName::Terminal).clicked() {
+                        picked = Some(MenuAction::OpenInTerminal);
+                    }
+                    if ui.menu_item("加入暂存区").icon(IconName::Pin).clicked() {
+                        picked = Some(MenuAction::AddToStaging);
+                    }
+                    if show_npp && ui.menu_item("用 Notepad++ 打开").icon(IconName::FileCode).clicked() {
+                        picked = Some(MenuAction::OpenInNotepadPP);
+                    }
+                    if show_bz && ui.menu_item("Bandizip 自动解压").icon(IconName::FileArchive).clicked() {
+                        picked = Some(MenuAction::BandizipAutoExtract);
+                    }
+                    if !self.cfg.bandizip.trim().is_empty() && ui.menu_item("添加到压缩包").icon(IconName::FileArchive).clicked() {
+                        picked = Some(MenuAction::BandizipCreateZip);
+                    }
+                    if first_is_img && ui.menu_item("用画图编辑").icon(IconName::Edit).clicked() {
+                        picked = Some(MenuAction::EditInPaint);
+                    }
+                    ui.menu_separator();
+                    if ui.menu_item("复制文件 (Ctrl+C)").icon(IconName::Copy).clicked() {
+                        picked = Some(MenuAction::CopyFiles);
+                    }
+                    if ui.menu_item("复制路径 (Ctrl+Shift+C)").icon(IconName::Clipboard).clicked() {
+                        picked = Some(MenuAction::CopyPath);
+                    }
+                    if ui.menu_item("复制文件名").icon(IconName::Clipboard).clicked() {
+                        picked = Some(MenuAction::CopyFileName);
+                    }
+                    if ui.menu_item("复制文件名(逗号)").icon(IconName::Clipboard).clicked() {
+                        picked = Some(MenuAction::CopyFileNameComma);
+                    }
+                    if ui.menu_item("粘贴 (Ctrl+V)").icon(IconName::Clipboard).clicked() {
+                        picked = Some(MenuAction::Paste);
+                    }
+                    ui.menu_separator();
+                    if ui.menu_item("重命名 (F2)").icon(IconName::Edit).clicked() {
+                        picked = Some(MenuAction::Rename);
+                    }
+                    if ui.menu_item("删除到回收站 (Delete)").icon(IconName::Trash).danger().clicked() {
+                        picked = Some(MenuAction::Recycle);
+                    }
+                    if ui.menu_item("彻底删除 (Shift+Delete)").icon(IconName::Trash).danger().clicked() {
+                        picked = Some(MenuAction::DeletePermanently);
+                    }
+                    ui.menu_separator();
+                    if ui.menu_item("刷新 (F5)").icon(IconName::Refresh).clicked() {
+                        picked = Some(MenuAction::Refresh);
+                    }
+                    for (idx, cmd) in self.cfg.menu.iter().enumerate() {
+                        if ui.menu_item(&cmd.label).icon(IconName::Terminal).clicked() {
+                            picked = Some(MenuAction::Custom(idx));
+                        }
+                    }
+                });
+            });
+            if let Some(action) = picked {
+                menu_outcome = Some((action, selected_first));
+            }
+        }
+        if empty_right_click {
+            self.set_status("先选中文件再右键");
+        }
+        if let Some((action, first)) = menu_outcome {
+            if matches!(action, MenuAction::Rename) {
+                self.rename_folder = Some(i);
+                self.rename_index = first;
+                self.rename_text = first
+                    .and_then(|idx| self.lists.get(i).and_then(|l| l.get(idx)))
+                    .map(|e| e.name.clone()).unwrap_or_default();
+                self.pending_open_rename = true;
+            } else if matches!(action, MenuAction::BandizipCreateZip) {
+                self.open_zip_dialog(i);
+            } else {
+                self.queue_action(i, action, String::new());
+            }
+        }
+        if let Some(rule) = sort_update {
+            if let Some(slot) = self.sort_edits.get_mut(i) { *slot = rule; }
+            if let Some(folder) = self.settings.folders.get_mut(i) { folder.sort = rule; }
+            self.persist();
+            self.refresh_one(i);
+        }
+        if table_active {
+            self.active_folder = i;
+            self.staging_active = false;
+        }
+
+        if let Some(idx) = double {
+            self.activate_entry(i, idx);
+        }
+        let _ = secondary;
+    }
+
+    /// 图标模式：图标 + 文件名网格；鼠标悬停用 tooltip 显示修改时间和大小。
+    fn icons_view(&mut self, ui: &mut Ui<'_>, i: usize, drag_zones: &mut Vec<(f32, f32, f32, f32)>) {
+        let list = self.lists.get(i).cloned().unwrap_or_default();
+        let item_width = self.cfg.icon_item_width;
+        let item_icons: Vec<Option<cpui::Bitmap>> = list.iter().map(|e| self.sys_icon(e)).collect();
+        let mut picked: Option<usize> = None;
+        let mut right_picked: Option<usize> = None;
+        let mut double_click = false;
+        let mut secondary = false;
+        let (mut icon_area, mut active) = ((0.0f32, 0.0f32, 0.0f32, 0.0f32), false);
+        let title_px = (self.cfg.font_size.round() - 1.0).clamp(9.0, 22.0);
+        let flow = ui.flow().gap(6);
+        flow.children(|ui| {
+            for (idx, e) in list.iter().enumerate() {
+                let selected = self.selections.get(i).is_some_and(|s| s.contains(&idx));
+                let full = e.path.to_string_lossy();
+                let tip = if e.is_dir {
+                    let size = if self.cfg.show_folder_size {
+                        format!("\n大小：{}", format_size(self.folder_size(&full)))
+                    } else { String::new() };
+                    format!("{}\n{}\n修改时间：{}{}", e.name, full, fmt_mtime(e.modified), size)
+                } else {
+                    format!("{}\n{}\n修改时间：{}\n大小：{}", e.name, full, fmt_mtime(e.modified), format_size(e.size))
+                };
+                let (_, resp) = ui.container(cpui::Style::column()
+                        .w(item_width).p(3).gap(3).items_center()
+                        .when(selected, |s| s.bg(cpui::Color::hex(0xdbeafe))))
+                    .children_with_response(|ui| {
+                        if let Some(bmp) = item_icons.get(idx).and_then(|o| o.as_ref()) {
+                            ui.image(bmp).w(28).h(28).tooltip(&tip);
+                        } else {
+                            ui.icon(icon_of(e)).size(28).text_color(if e.is_dir {
+                                Color::hex(0x2563eb)
+                            } else {
+                                Color::hex(0x6b7280)
+                            }).tooltip(&tip);
+                        }
+                        // 文件名居中：给定宽度 + 居中对齐 + 最多 2 行，长文件名省略；随字体大小设置实时缩放。
+                        ui.text(&e.name).text_size(title_px).text_align(Align::Center)
+                            .line_clamp(2).w(Sizing::Fixed(item_width - 6.0)).tooltip(&tip);
+                    });
+                if resp.hovered() { active = true; }
+                let r = resp.rect();
+                if r.w > 0.0 && r.h > 0.0 {
+                    let union = if icon_area.2 == 0.0 {
+                        (r.x, r.y, r.w, r.h)
+                    } else {
+                        let x = icon_area.0.min(r.x);
+                        let y = icon_area.1.min(r.y);
+                        (x, y, (icon_area.0 + icon_area.2).max(r.x + r.w) - x,
+                         (icon_area.1 + icon_area.3).max(r.y + r.h) - y)
+                    };
+                    icon_area = union;
+                }
+                if resp.clicked() { picked = Some(idx); }
+                if resp.double_clicked() { double_click = true; }
+                if resp.secondary_clicked() {
+                    secondary = true;
+                    right_picked = Some(idx);
+                    self.icon_menu_target = Some(resp);
+                } else if self.icon_menu_target.is_some_and(|t| t.id() == resp.id()) {
+                    // 用当帧最新 resp 覆盖（secondary_clicked 为 false），菜单才能正常关闭。
+                    self.icon_menu_target = Some(resp);
+                }
+            }
+        });
+        #[cfg(windows)]
+        drag_zones.push(icon_area);
+        if active {
+            self.active_folder = i;
+            self.staging_active = false;
+        }
+
+        if let Some(idx) = right_picked {
+            if let (Some(sel), Some(focused)) = (self.selections.get_mut(i), self.focused.get_mut(i)) {
+                if !sel.contains(&idx) {
+                    sel.clear();
+                    sel.insert(idx);
+                    *focused = Some(idx);
+                }
+            }
+        }
+
+        // 图标模式的选中遵循资源管理器语义：Ctrl 切换，Shift 连选，普通点击单选。
+        if let Some(idx) = picked {
+            if let (Some(sel), Some(focused)) = (self.selections.get_mut(i), self.focused.get_mut(i)) {
+                let ctrl = ui.input().command;
+                let shift = ui.input().shift;
+                if shift {
+                    let anchor = focused.unwrap_or(idx);
+                    sel.clear();
+                    for x in anchor.min(idx)..=anchor.max(idx) { sel.insert(x); }
+                } else if ctrl {
+                    if !sel.insert(idx) { sel.remove(&idx); }
+                    *focused = Some(idx);
+                } else {
+                    sel.clear();
+                    sel.insert(idx);
+                    *focused = Some(idx);
+                }
+            }
+        }
+        let selected_first = self.selections.get(i).and_then(|s| s.iter().next().copied());
+        let first_entry = selected_first.and_then(|idx| list.get(idx));
+        let first_is_file = first_entry.is_some_and(|e| !e.is_dir);
+        let first_is_img = first_entry
+            .is_some_and(|e| !e.is_dir && is_image_path(&e.path.to_string_lossy()));
+        let first_is_archive = first_entry
+            .is_some_and(|e| !e.is_dir && is_archive_path(&e.path.to_string_lossy()));
+        let show_npp = first_is_file && !self.cfg.notepadpp.trim().is_empty();
+        let show_bz = first_is_archive && !self.cfg.bandizip.trim().is_empty();
+        let mut action: Option<MenuAction> = None;
+        let custom: Vec<(usize, String)> = self.cfg.menu.iter().enumerate()
+            .map(|(idx, cmd)| (idx, cmd.label.clone())).collect();
+        if let Some(target) = self.icon_menu_target {
+        ui.with_theme(menu_theme(), |ui| {
+            ui.context_menu(&target).children(|ui| {
+                if ui.menu_item("打开").icon(IconName::ExternalLink).clicked() { action = Some(MenuAction::Open); }
+                if ui.menu_item("打开文件位置").icon(IconName::FolderOpen).clicked() { action = Some(MenuAction::OpenLocation); }
+                if ui.menu_item("在终端打开").icon(IconName::Terminal).clicked() { action = Some(MenuAction::OpenInTerminal); }
+                if ui.menu_item("加入暂存区").icon(IconName::Pin).clicked() { action = Some(MenuAction::AddToStaging); }
+                if show_npp && ui.menu_item("用 Notepad++ 打开").icon(IconName::FileCode).clicked() { action = Some(MenuAction::OpenInNotepadPP); }
+                if show_bz && ui.menu_item("Bandizip 自动解压").icon(IconName::FileArchive).clicked() { action = Some(MenuAction::BandizipAutoExtract); }
+                if !self.cfg.bandizip.trim().is_empty() && ui.menu_item("添加到压缩包").icon(IconName::FileArchive).clicked() { action = Some(MenuAction::BandizipCreateZip); }
+                if first_is_img && ui.menu_item("用画图编辑").icon(IconName::Edit).clicked() { action = Some(MenuAction::EditInPaint); }
+                ui.menu_separator();
+                if ui.menu_item("复制文件 (Ctrl+C)").icon(IconName::Copy).clicked() { action = Some(MenuAction::CopyFiles); }
+                if ui.menu_item("复制路径 (Ctrl+Shift+C)").icon(IconName::Clipboard).clicked() { action = Some(MenuAction::CopyPath); }
+                if ui.menu_item("复制文件名").icon(IconName::Clipboard).clicked() { action = Some(MenuAction::CopyFileName); }
+                if ui.menu_item("复制文件名(逗号)").icon(IconName::Clipboard).clicked() { action = Some(MenuAction::CopyFileNameComma); }
+                if ui.menu_item("粘贴 (Ctrl+V)").icon(IconName::Clipboard).clicked() { action = Some(MenuAction::Paste); }
+                ui.menu_separator();
+                if ui.menu_item("重命名 (F2)").icon(IconName::Edit).clicked() { action = Some(MenuAction::Rename); }
+                if ui.menu_item("删除到回收站 (Delete)").icon(IconName::Trash).danger().clicked() { action = Some(MenuAction::Recycle); }
+                if ui.menu_item("彻底删除 (Shift+Delete)").icon(IconName::Trash).danger().clicked() { action = Some(MenuAction::DeletePermanently); }
+                ui.menu_separator();
+                if ui.menu_item("刷新 (F5)").icon(IconName::Refresh).clicked() { action = Some(MenuAction::Refresh); }
+                ui.menu_separator();
+                for (idx, label) in &custom {
+                    if ui.menu_item(label).icon(IconName::Terminal).clicked() { action = Some(MenuAction::Custom(*idx)); }
+                }
+            });
+        });
+        }
+        if secondary && selected_first.is_none() {
+            self.set_status("先选中文件再右键");
+        }
+        if let Some(kind) = action {
+            if matches!(kind, MenuAction::Rename) {
+                self.rename_folder = Some(i);
+                self.rename_index = selected_first;
+                self.rename_text = selected_first
+                    .and_then(|idx| self.lists.get(i).and_then(|l| l.get(idx)))
+                    .map(|e| e.name.clone()).unwrap_or_default();
+                self.pending_open_rename = true;
+            } else if matches!(kind, MenuAction::BandizipCreateZip) {
+                self.open_zip_dialog(i);
+            } else {
+                self.queue_action(i, kind, String::new());
+            }
+        }
+        if double_click {
+            if let Some(idx) = self.selections.get(i).and_then(|s| s.iter().next().copied()) {
+                self.activate_entry(i, idx);
+            }
+        }
+    }
+
+    /// 双击进入子目录，或用系统默认程序打开文件。
+    fn activate_entry(&mut self, i: usize, idx: usize) {
+        if let Some(e) = self.lists.get(i).and_then(|l| l.get(idx)) {
+            if e.is_dir {
+                if let Some(sel) = self.selections.get_mut(i) { sel.clear(); }
+                if let Some(f) = self.focused.get_mut(i) { *f = None; }
+                if let Some(folder) = self.settings.folders.get_mut(i) {
+                    folder.current = e.path.to_string_lossy().replace('\\', "/");
+                }
+                self.persist();
+                self.refresh_one(i);
+            } else {
+                self.queue_action(i, MenuAction::Open, String::new());
+            }
+        }
+    }
+
+    /// 底部文件暂存区：独立于上方文件夹，只存路径快链，横向滚动，支持拖入/拖出、多选与右键菜单。
+    fn staging_panel(&mut self, ui: &mut Ui<'_>, drag_zones: &mut Vec<(f32, f32, f32, f32)>) {
+        let title_px = (self.cfg.font_size.round() - 1.0).clamp(9.0, 22.0);
+        let item_width = self.cfg.icon_item_width;
+        // 高度紧凑贴合图标+两行标题，减少上下留白。
+        let item_h = (34.0 + title_px * 2.0 * 1.15).round();
+        let list = self.staging_entries.clone();
+        let item_icons: Vec<Option<cpui::Bitmap>> = list.iter().map(|e| self.sys_icon(e)).collect();
+
+        let mut picked: Option<usize> = None;
+        let mut press_pick: Option<usize> = None;
+        let mut right_picked: Option<usize> = None;
+        let mut remove_idx: Option<usize> = None;
+        let mut double_idx: Option<usize> = None;
+        let mut hovered_panel = false;
+        let mut next_hover: Option<usize> = None;
+
+        let (_, card_resp) = ui.card().p(4).gap(2).children_with_response(|ui| {
+            ui.row().w_fill().gap(4).items_center().children(|ui| {
+                ui.text(format!("暂存区 ({})", list.len())).text_sm().muted();
+                ui.spacer();
+                if !list.is_empty() {
+                    if ui.button("全选").ghost().small().clicked() {
+                        self.staging_active = true;
+                        self.staging_sel.clear();
+                        for idx in 0..list.len() {
+                            self.staging_sel.insert(idx);
+                        }
+                    }
+                    if ui.button("取消").ghost().small().clicked() {
+                        self.staging_active = true;
+                        self.staging_sel.clear();
+                        self.staging_focused = None;
+                    }
+                    if ui.button("删除").ghost().small().clicked() {
+                        self.staging_active = true;
+                        self.queue_staging_action(MenuAction::RemoveFromStaging);
+                    }
+                    if ui.button("清空").ghost().small().clicked() {
+                        self.pending.push(PendingAction {
+                            kind: MenuAction::ClearStaging,
+                            paths: Vec::new(),
+                            new_name: String::new(),
+                        });
+                    }
+                }
+            });
+
+            if list.is_empty() {
+                ui.container(cpui::Style::row().w_fill().h(item_h).items_center().justify_center())
+                    .children(|ui| {
+                        ui.text("拖入文件/文件夹到此暂存（仅保存快链）").text_sm().muted();
+                    });
+            } else {
+                // 纯横向滚动：不显示竖向滚动条，鼠标滚轮直接控制横向滚动；预留滚动条槽避免遮挡文字与拖拽区域。
+                ui.scroll().flex_row().gap(4).scrollbar_gutter().w_fill().h(item_h + 10.0).children(|ui| {
+                    for (idx, e) in list.iter().enumerate() {
+                        let selected = self.staging_sel.contains(&idx);
+                        let full = e.path.to_string_lossy();
+                        let tip = format!("{}\n{}", e.name, full);
+                        let show_close = self.staging_hover == Some(idx);
+                        let (_, stack_resp) = ui.stack().w(item_width).children_with_response(|ui| {
+                            let (_, resp) = ui.container(
+                                    cpui::Style::column()
+                                        .w(item_width).p(2).gap(1).items_center()
+                                        .when(selected, |s| s.bg(Color::hex(0xdbeafe))),
+                                )
+                                .children_with_response(|ui| {
+                                    ui.row().w_fill().items_start().children(|ui| {
+                                        ui.spacer();
+                                        if let Some(bmp) = item_icons.get(idx).and_then(|o| o.as_ref()) {
+                                            ui.image(bmp).w(26).h(26).tooltip(&tip);
+                                        } else {
+                                            ui.icon(icon_of(e)).size(26).text_color(if e.is_dir {
+                                                Color::hex(0x2563eb)
+                                            } else {
+                                                Color::hex(0x6b7280)
+                                            }).tooltip(&tip);
+                                        }
+                                        ui.spacer();
+                                    });
+                                    ui.text(&e.name).text_size(title_px).text_align(Align::Center)
+                                        .line_clamp(2).w(Sizing::Fixed(item_width - 4.0)).tooltip(&tip);
+                                });
+                            // 悬停时在项右上角叠加移除按钮（不占布局宽度，不顶开右侧项）。
+                            if show_close {
+                                ui.row().w_fill().justify_end().children(|ui| {
+                                    if ui.button("").icon(IconName::Close).icon_only().small()
+                                        .tooltip("移出暂存区").clicked()
+                                    {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+                            }
+                            if resp.hovered() {
+                                hovered_panel = true;
+                            }
+                            // 按下瞬间即选中未选项，确保直接拖拽时 OLE 拖出立即拿到路径。
+                            if resp.pressed() && !ui.input().command && !ui.input().shift && !selected {
+                                press_pick = Some(idx);
+                            }
+                            if resp.clicked() { picked = Some(idx); }
+                            if resp.double_clicked() { double_idx = Some(idx); }
+                            if resp.secondary_clicked() {
+                                right_picked = Some(idx);
+                                self.staging_menu_target = Some(resp);
+                            } else if self.staging_menu_target.is_some_and(|t| t.id() == resp.id()) {
+                                self.staging_menu_target = Some(resp);
+                            }
+                        });
+                        if stack_resp.hovered() {
+                            next_hover = Some(idx);
+                            hovered_panel = true;
+                        }
+                        let ir = stack_resp.rect();
+                        if ir.w > 0.0 && ir.h > 0.0 {
+                            #[cfg(windows)]
+                            drag_zones.push((ir.x, ir.y, ir.w, ir.h));
+                        }
+                    }
+                });
+            }
+        });
+        self.staging_hover = next_hover;
+
+        let cr = card_resp.rect();
+        if cr.w > 0.0 && cr.h > 0.0 {
+            self.staging_rect = Some((cr.x, cr.y, cr.w, cr.h));
+        }
+        if card_resp.hovered() || hovered_panel {
+            self.staging_active = true;
+        }
+
+        if let Some(idx) = press_pick {
+            self.staging_active = true;
+            self.staging_sel.clear();
+            self.staging_sel.insert(idx);
+            self.staging_focused = Some(idx);
+        }
+
+        if let Some(idx) = remove_idx {
+            let mut set = BTreeSet::new();
+            set.insert(idx);
+            self.settings.remove_staging_indices(&set);
+            self.staging_sel.remove(&idx);
+            self.staging_focused = None;
+            self.persist();
+            self.rebuild_staging();
+        }
+
+        if let Some(idx) = right_picked {
+            self.staging_active = true;
+            if !self.staging_sel.contains(&idx) {
+                self.staging_sel.clear();
+                self.staging_sel.insert(idx);
+                self.staging_focused = Some(idx);
+            }
+        }
+
+        if let Some(idx) = picked {
+            self.staging_active = true;
+            let ctrl = ui.input().command;
+            let shift = ui.input().shift;
+            if shift {
+                let anchor = self.staging_focused.unwrap_or(idx);
+                self.staging_sel.clear();
+                for x in anchor.min(idx)..=anchor.max(idx) { self.staging_sel.insert(x); }
+            } else if ctrl {
+                if !self.staging_sel.insert(idx) { self.staging_sel.remove(&idx); }
+                self.staging_focused = Some(idx);
+            } else {
+                self.staging_sel.clear();
+                self.staging_sel.insert(idx);
+                self.staging_focused = Some(idx);
+            }
+        }
+
+        if let Some(idx) = double_idx {
+            if let Some(e) = self.staging_entries.get(idx) {
+                #[cfg(windows)]
+                win::shell_open(&e.path.to_string_lossy());
+                #[cfg(not(windows))]
+                let _ = e;
+            }
+        }
+
+        let selected_first = self.staging_sel.iter().next().copied();
+        let first_entry = selected_first.and_then(|idx| list.get(idx));
+        let first_is_file = first_entry.is_some_and(|e| !e.is_dir);
+        let first_is_img = first_entry.is_some_and(|e| !e.is_dir && is_image_path(&e.path.to_string_lossy()));
+        let first_is_archive = first_entry.is_some_and(|e| !e.is_dir && is_archive_path(&e.path.to_string_lossy()));
+        let show_npp = first_is_file && !self.cfg.notepadpp.trim().is_empty();
+        let show_bz = first_is_archive && !self.cfg.bandizip.trim().is_empty();
+        let mut action: Option<MenuAction> = None;
+        let custom: Vec<(usize, String)> = self.cfg.menu.iter().enumerate()
+            .map(|(idx, cmd)| (idx, cmd.label.clone())).collect();
+        if let Some(target) = self.staging_menu_target {
+            ui.with_theme(menu_theme(), |ui| {
+                ui.context_menu(&target).children(|ui| {
+                    if ui.menu_item("打开").icon(IconName::ExternalLink).clicked() { action = Some(MenuAction::Open); }
+                    if ui.menu_item("打开文件位置").icon(IconName::FolderOpen).clicked() { action = Some(MenuAction::OpenLocation); }
+                    if ui.menu_item("在终端打开").icon(IconName::Terminal).clicked() { action = Some(MenuAction::OpenInTerminal); }
+                    if show_npp && ui.menu_item("用 Notepad++ 打开").icon(IconName::FileCode).clicked() { action = Some(MenuAction::OpenInNotepadPP); }
+                    if show_bz && ui.menu_item("Bandizip 自动解压").icon(IconName::FileArchive).clicked() { action = Some(MenuAction::BandizipAutoExtract); }
+                    if !self.cfg.bandizip.trim().is_empty() && ui.menu_item("添加到压缩包").icon(IconName::FileArchive).clicked() { action = Some(MenuAction::BandizipCreateZip); }
+                    if first_is_img && ui.menu_item("用画图编辑").icon(IconName::Edit).clicked() { action = Some(MenuAction::EditInPaint); }
+                    ui.menu_separator();
+                    if ui.menu_item("复制文件 (Ctrl+C)").icon(IconName::Copy).clicked() { action = Some(MenuAction::CopyFiles); }
+                    if ui.menu_item("复制路径 (Ctrl+Shift+C)").icon(IconName::Clipboard).clicked() { action = Some(MenuAction::CopyPath); }
+                    if ui.menu_item("复制文件名").icon(IconName::Clipboard).clicked() { action = Some(MenuAction::CopyFileName); }
+                    if ui.menu_item("复制文件名(逗号)").icon(IconName::Clipboard).clicked() { action = Some(MenuAction::CopyFileNameComma); }
+                    ui.menu_separator();
+                    if ui.menu_item("移出暂存区 (Delete)").icon(IconName::Close).clicked() { action = Some(MenuAction::RemoveFromStaging); }
+                    if ui.menu_item("清空暂存区").icon(IconName::Trash).danger().clicked() { action = Some(MenuAction::ClearStaging); }
+                    if !custom.is_empty() {
+                        ui.menu_separator();
+                        for (idx, label) in &custom {
+                            if ui.menu_item(label).icon(IconName::Terminal).clicked() { action = Some(MenuAction::Custom(*idx)); }
+                        }
+                    }
+                });
+            });
+        }
+        if let Some(kind) = action {
+            if matches!(kind, MenuAction::BandizipCreateZip) {
+                let paths = self.staging_selected_paths();
+                self.open_zip_dialog_paths(self.active_folder, paths);
+            } else {
+                self.queue_staging_action(kind);
+            }
+        }
+    }
+
+    fn settings_panel(&mut self, ui: &mut Ui<'_>) {
+        let mut cfg_changed = false;
+        let mut opacity_changed = false;
+        ui.card().p(10).gap(6).children(|ui| {
+            ui.form().children(|ui| {
+                ui.field("窗口宽高").children(|ui| {
+                    cfg_changed |= ui.number_input(&mut self.cfg.width, 80.0f32..=7680.0).w(76).changed();
+                    cfg_changed |= ui.number_input(&mut self.cfg.height, 80.0f32..=7680.0).w(76).changed();
+                });
+                ui.field("透明度").children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        if ui.slider(&mut self.cfg.opacity, 0.05..=1.0).step(0.01).w(120).changed() {
+                            cfg_changed = true;
+                            opacity_changed = true;
+                        }
+                        ui.text(format!("{:.0}%", self.cfg.opacity * 100.0)).muted();
+                    });
+                });
+                ui.field("窗口层级").children(|ui| {
+                    let levels: Vec<(String, &'static str)> = vec![
+                        ("topmost".into(), "置顶"), ("normal".into(), "普通"), ("bottom".into(), "桌面底层")
+                    ];
+                    cfg_changed |= ui.select(&mut self.cfg.z_order, &levels).small().changed();
+                });
+                ui.field("字体大小").children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        cfg_changed |= ui.slider(&mut self.cfg.font_size, 10.0..=24.0).step(1.0).w(120).changed();
+                        ui.text(format!("{}px", self.cfg.font_size_px())).muted();
+                    });
+                });
+                ui.field("窗口边距").children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        cfg_changed |= ui.slider(&mut self.cfg.padding, 1.0..=24.0).step(1.0).w(120).changed();
+                        ui.text(format!("{}px", self.cfg.padding.round() as u32)).muted();
+                    });
+                });
+                ui.field("显示模式").children(|ui| {
+                    let modes: Vec<(String, &'static str)> = vec![
+                        ("list".into(), "列表"), ("icons".into(), "图标")
+                    ];
+                    if ui.select(&mut self.settings.view_mode, &modes).small().changed() {
+                        self.view_mode = if self.settings.view_mode == "icons" { ViewMode::Icons } else { ViewMode::List };
+                        self.persist();
+                    }
+                });
+                ui.field("图标宽度").children(|ui| {
+                    cfg_changed |= ui.number_input(&mut self.cfg.icon_item_width, 48.0f32..=200.0).w(90).changed();
+                });
+                ui.field("文件夹大小").children(|ui| {
+                    cfg_changed |= ui.checkbox(&mut self.cfg.show_folder_size, "显示").changed();
+                });
+                ui.field("系统图标").children(|ui| {
+                    cfg_changed |= ui.checkbox(&mut self.cfg.system_icons, "使用资源管理器图标").changed();
+                });
+                ui.field("快捷键").children(|ui| {
+                    cfg_changed |= ui.text_input(&mut self.cfg.hotkey_toggle).w(120).changed();
+                });
+                #[cfg(windows)]
+                ui.field("开机自启").children(|ui| {
+                    if ui.checkbox(&mut self.auto_start, "随 Windows 登录自动启动").changed() {
+                        let target = self.auto_start;
+                        let ok = win::set_auto_start(target);
+                        self.auto_start = win::is_auto_start_enabled();
+                        self.set_status(if !ok {
+                            "开机自启设置失败"
+                        } else if self.auto_start {
+                            "已开启开机自启"
+                        } else {
+                            "已关闭开机自启"
+                        });
+                    }
+                });
+            });
+            ui.text(format!("当前快捷键：{}", hint(&self.cfg.hotkey_toggle))).muted();
+            ui.text("配置文件：exe 同目录 config.toml / config.json").muted();
+        });
+        if cfg_changed {
+            self.cfg.save();
+            #[cfg(windows)]
+            if opacity_changed {
+                let hwnd = win::find_window_by_title(&self.cfg.title);
+                win::apply_layer(hwnd, self.cfg.opacity, self.cfg.z_order == "bottom");
+            }
+        }
+    }
+
+
+
+}
+
+impl App for FilesApp {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        // 位置记忆：每帧记，关闭时 persist() 落盘。
+        if let Some(pos) = ui.window_position() {
+            self.settings.window_pos = Some(pos);
+        }
+
+        // Ctrl+C / Ctrl+Shift+C：和资源管理器一致（Ctrl+C 复制文件本身，Ctrl+Shift+C 复制路径）。
+        // 用 Shortcut 检测；多选由 table.selection() 维护。
+        if ui.shortcut_pressed(Shortcut::command('c')) {
+            if self.staging_active {
+                self.queue_staging_action(MenuAction::CopyFiles);
+            } else {
+                let i = self.active_folder;
+                self.queue_action(i, MenuAction::CopyFiles, String::new());
+            }
+        }
+        if ui.shortcut_pressed(Shortcut::command('c').shift()) {
+            if self.staging_active {
+                self.queue_staging_action(MenuAction::CopyPath);
+            } else {
+                let i = self.active_folder;
+                self.queue_action(i, MenuAction::CopyPath, String::new());
+            }
+        }
+        if ui.shortcut_pressed(Shortcut::command('a')) {
+            if self.staging_active {
+                self.staging_sel.clear();
+                for idx in 0..self.staging_entries.len() {
+                    self.staging_sel.insert(idx);
+                }
+            } else {
+                let i = self.active_folder;
+                let len = self.lists.get(i).map(|l| l.len()).unwrap_or(0);
+                if let Some(sel) = self.selections.get_mut(i) {
+                    sel.clear();
+                    for idx in 0..len {
+                        sel.insert(idx);
+                    }
+                }
+            }
+        }
+        if ui.shortcut_pressed(Shortcut::command('v')) {
+            let i = self.active_folder;
+            self.queue_action(i, MenuAction::Paste, String::new());
+        }
+        if ui.shortcut_pressed(Shortcut::new(cpui::Key::F5)) {
+            self.rebuild_lists();
+        }
+        if ui.shortcut_pressed(Shortcut::new(cpui::Key::F2)) {
+            let i = self.active_folder;
+            let first = self.selections.get(i).and_then(|s| s.iter().next().copied());
+            if let Some(idx) = first {
+                self.rename_folder = Some(i);
+                self.rename_index = Some(idx);
+                self.rename_text = self.lists.get(i).and_then(|l| l.get(idx))
+                    .map(|e| e.name.clone()).unwrap_or_default();
+                self.pending_open_rename = true;
+            }
+        }
+        if ui.shortcut_pressed(Shortcut::new(cpui::Key::Delete).shift()) {
+            if self.staging_active {
+                self.queue_staging_action(MenuAction::RemoveFromStaging);
+            } else {
+                let i = self.active_folder;
+                self.queue_action(i, MenuAction::DeletePermanently, String::new());
+            }
+        } else if ui.shortcut_pressed(Shortcut::new(cpui::Key::Delete)) {
+            if self.staging_active {
+                self.queue_staging_action(MenuAction::RemoveFromStaging);
+            } else {
+                let i = self.active_folder;
+                self.queue_action(i, MenuAction::Recycle, String::new());
+            }
+        }
+
+        let theme = base_theme(self.cfg.font_size_px());
+        ui.with_theme(theme, |ui| {
+            self.panel(ui);
+        });
+
+        // UI 外执行动作（复制文件/删除/重命名/自定义菜单）。
+        self.run_actions();
+        if let Some(text) = self.pending_text.take() {
+            ui.copy_text(text);
+            self.set_status("已复制路径到剪贴板");
+        }
+
+        // 同步当前选中文件，供窗口子类的 OLE 拖出使用。
+        #[cfg(windows)]
+        {
+            let drag_paths = if self.staging_active {
+                self.staging_selected_paths()
+            } else {
+                self.selected_paths(self.active_folder)
+            };
+            win::set_drag_files(drag_paths);
+        }
+
+        // 定时兜底刷新（1s），与 FS 监听一起工作。
+        if self.cfg.auto_refresh && self.last_refresh.elapsed() >= Duration::from_secs(1) {
+            for i in 0..self.lists.len() { self.refresh_one(i); }
+            self.rebuild_staging();
+        }
+    }
+
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        if !self.opened {
+            self.opened = true;
+            log::info("打开主窗口");
+            app.open_window(main_window(), self.window_options());
+            self.settings.window_visible = true;
+        }
+        if self.waker.is_none() {
+            let waker = app.waker();
+            #[cfg(windows)]
+            {
+                let wake: std::sync::Arc<dyn Fn() + Send + Sync> =
+                    std::sync::Arc::new({ let w = waker.clone(); move || w.wake() });
+                win::set_waker(wake);
+                if let Some(native) = &self.native {
+                    // 目录线程后面也会 wake，走同一个 waker。
+                    let _ = native;
+                }
+            }
+            self.waker = Some(waker);
+        }
+
+        #[cfg(windows)]
+        {
+            let mut events = Vec::new();
+            if let Some(native) = &self.native {
+                while let Ok(ev) = native.events.try_recv() { events.push(ev); }
+            }
+            if let Some(watcher) = &self.dir_watcher {
+                while let Ok(ev) = watcher.rx.try_recv() { events.push(ev); }
+            }
+            for ev in events {
+                match ev {
+                    NativeEvent::Toggle => {
+                        let vis = self.settings.window_visible;
+                        log::info(format!("触发切换窗口：当前可见={vis}"));
+                        if vis {
+                            app.hide_window(main_window());
+                            self.settings.window_visible = false;
+                            self.persist();
+                        } else {
+                            app.show_window(main_window());
+                            app.focus_window(main_window());
+                            self.settings.window_visible = true;
+                            self.persist();
+                        }
+                    }
+                    NativeEvent::Relaunch => {
+                        // 恢复到上次显示状态：隐藏则显示，已显示则前移；relaunch=show 时强制显示。
+                        if !app.is_window_visible(main_window()) {
+                            app.show_window(main_window());
+                            app.focus_window(main_window());
+                            self.settings.window_visible = true;
+                        } else {
+                            app.focus_window(main_window());
+                        }
+                        if self.cfg.relaunch == "show" {
+                            self.settings.window_visible = true;
+                        }
+                        self.persist();
+                    }
+                    NativeEvent::DirChanged => {
+                        for i in 0..self.lists.len() { self.refresh_one(i); }
+                        app.waker().wake();
+                    }
+                    NativeEvent::Tray(click) => match click {
+                        TrayClick::Double | TrayClick::Toggle => {
+                            if self.settings.window_visible {
+                                app.hide_window(main_window());
+                                self.settings.window_visible = false;
+                                self.persist();
+                            } else {
+                                app.show_window(main_window());
+                                app.focus_window(main_window());
+                                self.settings.window_visible = true;
+                                self.persist();
+                            }
+                        }
+                        TrayClick::Settings => {
+                            self.show_settings = true;
+                            #[cfg(windows)]
+                            {
+                                self.auto_start = win::is_auto_start_enabled();
+                            }
+                            if !app.is_window_visible(main_window()) {
+                                app.show_window(main_window());
+                                self.settings.window_visible = true;
+                            }
+                            app.focus_window(main_window());
+                        }
+                        TrayClick::Refresh => self.rebuild_lists(),
+                        TrayClick::Quit => {
+                            self.persist();
+                            app.quit();
+                            return;
+                        }
+                    },
+                }
+            }
+        }
+
+        // 原生层：托盘 + 全局热键在第一次 update 里装好（waker 就绪后）。
+        #[cfg(windows)]
+        if self.native.is_none() {
+            self.native = Native::setup(&self.cfg);
+        }
+
+        // 窗口打开后应用层级/透明度/边缘缩放 + 文件拖出子类。CPUI 的窗口句柄要等
+        // 第一帧之后才拿得到，且首次常常拿不到，所以要重试直到成功，不能只试一次。
+        #[cfg(windows)]
+        if !self.native_ready {
+            if app.windows().contains(&main_window()) {
+                let title = self.cfg.title.clone();
+                let hwnd = win::find_window_by_title(&title);
+                if !hwnd.is_null() {
+                    self.native_ready = true;
+                    self.main_hwnd = hwnd as usize;
+                    win::apply_layer(hwnd, self.cfg.opacity, false);
+                    if self.cfg.z_order == "bottom" {
+                        win::attach_to_desktop(&title);
+                    }
+                    // 子类同时负责边缘缩放（按配置）和文件拖出（始终需要）。
+                    win::install_resize_subclass(hwnd, self.cfg.resize_edges);
+                } else {
+                    // 下一帧再试（用 waker 驱动），避免永久漏装子类导致拖不出。
+                    app.waker().wake();
+                }
+            } else {
+                // open_window 当帧窗口尚未进入 app.windows()，主动 wake 等下一轮 update()。
+                app.waker().wake();
+            }
+        }
+
+        // 目录监听：文件夹列表或当前子目录变化时自动重建监听线程。
+        #[cfg(windows)]
+        if self.cfg.auto_refresh && self.native_ready {
+            let paths: Vec<String> = self.settings.folders.iter()
+                .filter(|f| folder_available(f))
+                .map(|f| f.current.clone())
+                .collect();
+            if paths != self.watched_paths {
+                self.dir_watcher = if paths.is_empty() {
+                    None
+                } else {
+                    Some(win::watch_dirs(paths.clone()))
+                };
+                self.watched_paths = paths;
+            }
+        }
+    }
+
+    fn close_requested(&mut self, _window: Window) -> bool {
+        self.settings.window_visible = false;
+        self.persist();
+        true
+    }
+}

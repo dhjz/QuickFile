@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg1" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="55%" stop-color="#1E1B4B"/>
+      <stop offset="100%" stop-color="#0C4A6E"/>
+    </linearGradient>
+    <radialGradient id="glow1" cx="50%" cy="42%" r="55%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="folderBack1" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="folderFront1" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
+    </linearGradient>
+    <linearGradient id="ring1" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#A5F3FC"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.25"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 圆角深空底座 -->
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#bg1)"/>
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#glow1)"/>
+  <rect x="18" y="18" width="220" height="220" rx="50" fill="none" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="2"/>
+
+  <!-- 文件夹背板 -->
+  <path d="M50 74 C50 63 59 54 70 54 L106 54 C112 54 117 57 121 62 L129 72 L186 72 C197 72 206 81 206 92 L206 176 C206 187 197 196 186 196 L70 196 C59 196 50 187 50 176 Z"
+        fill="url(#folderBack1)"/>
+
+  <!-- 悬浮透明文档层 -->
+  <rect x="64" y="82" width="128" height="44" rx="10" fill="#E0F2FE" fill-opacity="0.92"/>
+  <rect x="78" y="94" width="52" height="6" rx="3" fill="#0284C7" fill-opacity="0.55"/>
+
+  <!-- 文件夹前盖（微透光） -->
+  <rect x="46" y="96" width="164" height="104" rx="20" fill="url(#folderFront1)"/>
+  <rect x="47" y="97" width="162" height="102" rx="19" fill="none" stroke="#BAE6FD" stroke-opacity="0.45" stroke-width="2"/>
+
+  <!-- 中心时空圆环与指针 -->
+  <circle cx="128" cy="148" r="28" fill="#0F172A" fill-opacity="0.32" stroke="url(#ring1)" stroke-width="4"/>
+  <path d="M128 132 L128 148 L140 155" fill="none" stroke="#F0F9FF" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="128" cy="148" r="4" fill="#38BDF8"/>
+</svg>

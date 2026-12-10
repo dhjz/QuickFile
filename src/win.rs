@@ -1,0 +1,1255 @@
+//! Win32 原生集成：全局热键、托盘、单实例唤醒、文件剪贴板、
+//! ShellExecute / "打开文件位置" / 系统删除 / 层级 / 透明度 / 无边框边缘缩放 / 目录变化监听。
+//! CPUI 本身不提供这些能力，这里用 windows-sys 补上；文件拖出到别的窗口用 shell 的标准拖放。
+
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Mutex, OnceLock};
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError,
+    GlobalFree, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
+    E_NOINTERFACE, E_POINTER, S_OK, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP,
+    DRAGDROP_S_USEDEFAULTCURSORS,
+};
+use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows_sys::core::{GUID, HRESULT};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, FILE_NOTIFY_CHANGE,
+    FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_DIR_NAME,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+    FindFirstChangeNotificationW, FindNextChangeNotification, GetFileAttributesW,
+};
+use windows_sys::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, OleInitialize};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    SetClipboardData,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW,
+};
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, GetCurrentProcessId, OpenEventW, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject,
+};
+use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey, ReleaseCapture,
+};
+use windows_sys::Win32::UI::Shell::{
+    DragQueryFileW, FOF_ALLOWUNDO, FO_DELETE, HDROP, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NOTIFYICONDATAW, SHFILEINFOW, SHFileOperationW, SHFILEOPSTRUCTW, SHGFI_ICON,
+    SHGFI_LARGEICON, SHGetFileInfoW, ShellExecuteW, Shell_NotifyIconW, ILFree,
+    SHParseDisplayName, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, BHID_DataObject,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
+    GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    GetAncestor, GA_ROOT, GetCursorPos, WindowFromPoint, LoadCursorW, SetCursor, IDC_NO,
+    HWND_BOTTOM, HWND_MESSAGE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, LoadImageW, MF_SEPARATOR, MF_STRING,
+    PostMessageW, RegisterClassW, ShowWindow, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW,
+    SetWindowPos, TrackPopupMenu, TPM_RETURNCMD, TPM_RIGHTBUTTON, GWLP_WNDPROC,
+    IMAGE_ICON, LR_DEFAULTCOLOR, LWA_ALPHA, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_RBUTTONUP, WM_USER, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
+};
+
+use crate::config::Config;
+use crate::log;
+
+// 某些 windows-sys 版本对这些常量的定义略有差异，统一自己写死数值避免 feature 不匹配。
+const FILE_NOTIFY_CHANGE_ALL: FILE_NOTIFY_CHANGE = FILE_NOTIFY_CHANGE_FILE_NAME
+    | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE
+    | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_CREATION;
+
+/// 托盘菜单动作。定义在 app 层（这里直接引用 app 的枚举，避免重复）。
+use crate::app::TrayClick;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeEvent {
+    Toggle,          // 全局热键
+    Relaunch,        // 再次双击 exe
+    Tray(TrayClick),
+    DirChanged,      // FS 监听命中
+}
+
+pub struct Native {
+    pub events: Receiver<NativeEvent>,
+    tray_hwnd: HWND,
+}
+
+const WAKE_EVENT: &str = "Local\\QuickFile.ShowPanel\0";
+static TRAY_TX: OnceLock<Sender<NativeEvent>> = OnceLock::new();
+static EVENT_TX: OnceLock<Sender<NativeEvent>> = OnceLock::new();
+static WAKE: OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+/// 当前选中的文件路径，app 每帧写入；窗口子类在鼠标拖动开始时读它启动 OLE 拖放。
+static DRAG_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// 文件表在窗口内的逻辑矩形 (x, y, w, h)，app 每帧写入。
+static DRAG_ZONES: Mutex<Vec<(f32, f32, f32, f32)>> = Mutex::new(Vec::new());
+/// 左键按下起点（客户区坐标），None 表示未按。
+static DRAG_ORIGIN: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+/// 是否已经启动过拖放，避免一次按下触发多次；松开/再按下时复位。
+static DRAG_STARTED: Mutex<bool> = Mutex::new(false);
+
+pub fn set_waker(wake: std::sync::Arc<dyn Fn() + Send + Sync>) { let _ = WAKE.set(wake); }
+
+/// app 每帧同步当前选中文件，供窗口子类的拖放使用。
+pub fn set_drag_files(paths: Vec<String>) {
+    if let Ok(mut guard) = DRAG_FILES.lock() { *guard = paths; }
+}
+
+/// app 每帧写入文件表的逻辑矩形。
+pub fn set_drag_zones(zones: Vec<(f32, f32, f32, f32)>) {
+    if let Ok(mut guard) = DRAG_ZONES.lock() { *guard = zones; }
+}
+fn wake_app() { if let Some(w) = WAKE.get() { w(); } }
+
+const WM_TRAY: u32 = WM_USER + 1;
+const HOTKEY_ID: i32 = 1;
+const CLASS: &[u16] = &[
+    'F' as u16, 'i' as u16, 'l' as u16, 'e' as u16, 's' as u16, 'C' as u16, 'p' as u16,
+    'u' as u16, 'i' as u16, 'N' as u16, 'a' as u16, 't' as u16, 'i' as u16, 'v' as u16, 'e' as u16, 0,
+];
+const TITLE: &[u16] = &[
+    'F' as u16, 'i' as u16, 'l' as u16, 'e' as u16, 's' as u16, 'C' as u16, 'p' as u16,
+    'u' as u16, 'I' as u16, 0,
+];
+
+/// 再双击 exe：给已有实例发事件，让它恢复上次显示状态（或只显示，按 config.relaunch）。
+pub fn claim_single_instance() -> bool {
+    let name: Vec<u16> = "Local\\QuickFile.SingleInstance\0".encode_utf16().collect();
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+        if handle.is_null() {
+            log::error("单实例互斥体创建失败");
+            return false;
+        }
+        let dup = GetLastError() == ERROR_ALREADY_EXISTS;
+        log::info(format!("单实例检查：{}", if dup { "已有实例" } else { "首个实例" }));
+        if dup {
+            let event: Vec<u16> = WAKE_EVENT.encode_utf16().collect();
+            let ev = OpenEventW(EVENT_MODIFY_STATE, 0, event.as_ptr());
+            if ev.is_null() {
+                log::warn("通知已有实例失败：事件不存在");
+            } else {
+                SetEvent(ev);
+                CloseHandle(ev);
+                log::info("已通知已有实例恢复窗口");
+            }
+        }
+        !dup
+    }
+}
+
+pub fn watch_show_event() {
+    let event: Vec<u16> = WAKE_EVENT.encode_utf16().collect();
+    unsafe {
+        let ev = CreateEventW(std::ptr::null(), 0, 0, event.as_ptr());
+        if ev.is_null() { log::error("创建唤醒事件失败"); return; }
+        let ev = ev as usize;
+        std::thread::spawn(move || loop {
+            if WaitForSingleObject(ev as HANDLE, u32::MAX) == WAIT_OBJECT_0 {
+                log::info("收到再次启动通知");
+                if let Some(tx) = EVENT_TX.get() {
+                    let _ = tx.send(NativeEvent::Relaunch);
+                }
+                wake_app();
+            }
+        });
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_HOTKEY if wparam as i32 == HOTKEY_ID => {
+            if let Some(tx) = EVENT_TX.get() {
+                let _ = tx.send(NativeEvent::Toggle);
+            }
+            wake_app();
+        }
+        WM_TRAY => match lparam as u32 {
+            WM_LBUTTONDBLCLK => {
+                if let Some(tx) = TRAY_TX.get() {
+                    let _ = tx.send(NativeEvent::Relaunch);
+                }
+                wake_app();
+            }
+            WM_RBUTTONUP => unsafe { show_tray_menu(hwnd) },
+            _ => {}
+        },
+        _ => {}
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+unsafe fn show_tray_menu(hwnd: HWND) {
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() { return; }
+    let items: &[(u32, &str)] = &[
+        (1, "显示/隐藏窗口"), (2, "设置"), (3, "刷新文件"), (4, "退出"),
+    ];
+    for (id, label) in items {
+        if *id == 4 {
+            unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()); }
+        }
+        let mut text: Vec<u16> = label.encode_utf16().collect();
+        text.push(0);
+        unsafe { AppendMenuW(menu, MF_STRING, *id as usize, text.as_ptr()); }
+    }
+    unsafe { SetForegroundWindow(hwnd); }
+    let mut pos = POINT { x: 0, y: 0 };
+    let picked = if unsafe { GetCursorPos(&mut pos) } != 0 {
+        unsafe { TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pos.x, pos.y, 0, hwnd, std::ptr::null()) }
+    } else { 0 };
+    unsafe {
+        DestroyMenu(menu);
+        PostMessageW(hwnd, WM_USER + 2, 0, 0);
+    }
+    let action = match picked {
+        1 => Some(TrayClick::Toggle),
+        2 => Some(TrayClick::Settings),
+        3 => Some(TrayClick::Refresh),
+        4 => Some(TrayClick::Quit),
+        _ => None,
+    };
+    if let (Some(a), Some(tx)) = (action, TRAY_TX.get()) {
+        let _ = tx.send(NativeEvent::Tray(a));
+        wake_app();
+    }
+}
+
+impl Drop for Native {
+    fn drop(&mut self) {
+        unsafe {
+            UnregisterHotKey(self.tray_hwnd, HOTKEY_ID);
+            let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+            data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            data.hWnd = self.tray_hwnd;
+            data.uID = 1;
+            Shell_NotifyIconW(NIM_DELETE, &data);
+            DestroyWindow(self.tray_hwnd);
+        }
+    }
+}
+
+impl Native {
+    pub fn setup(cfg: &Config) -> Option<Self> {
+        let (tx, events) = channel();
+        if EVENT_TX.set(tx.clone()).is_err() || TRAY_TX.set(tx).is_err() {
+            log::warn("事件通道已初始化过");
+            return None;
+        }
+        unsafe {
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(wndproc),
+                hInstance: GetModuleHandleW(std::ptr::null()),
+                lpszClassName: CLASS.as_ptr(),
+                cbClsExtra: 0, cbWndExtra: 0, hIcon: std::ptr::null_mut(), hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(), lpszMenuName: std::ptr::null(),
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(0, CLASS.as_ptr(), TITLE.as_ptr(), 0, 0, 0, 0, 0,
+                HWND_MESSAGE, std::ptr::null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null());
+            if hwnd.is_null() { log::error("消息窗口创建失败"); return None; }
+            install_tray(hwnd);
+            // 注册配置里写的全局组合键（如 alt+q）。
+            register_config_hotkey(hwnd, &cfg.hotkey_toggle);
+            watch_show_event();
+            log::info("原生层就绪：托盘 + 全局热键 + 目录监听");
+            Some(Self { events, tray_hwnd: hwnd })
+        }
+    }
+}
+
+/// 把 config.hotkey_toggle 解析成 RegisterHotKey 的修饰键 + VK 并注册到消息窗口。
+fn register_config_hotkey(hwnd: HWND, spec: &str) {
+    use crate::hotkey::parse_hotkey;
+    let Some(hk) = parse_hotkey(spec) else { return };
+    let Some(vk) = hk.vk() else { return };
+    let mut mods = 0u32;
+    if hk.alt { mods |= MOD_ALT; }
+    if hk.ctrl { mods |= MOD_CONTROL; }
+    if hk.shift { mods |= MOD_SHIFT; }
+    if hk.win { mods |= MOD_WIN; }
+    let ok = unsafe { RegisterHotKey(hwnd, HOTKEY_ID, mods, vk as u32) };
+    log::info(format!("全局热键 {}：{}", spec, if ok != 0 { "已注册" } else { "注册失败（可能被占用）" }));
+}
+
+fn install_tray(hwnd: HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IDI_APPLICATION;
+    unsafe {
+        let resource = 1usize as *const u16; // MAKEINTRESOURCE(1)
+        let icon = LoadImageW(GetModuleHandleW(std::ptr::null()), resource, IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
+        let icon = if icon.is_null() {
+            LoadImageW(std::ptr::null_mut(), IDI_APPLICATION, IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR)
+        } else { icon };
+        let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = hwnd;
+        data.uID = 1;
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        data.uCallbackMessage = WM_TRAY;
+        data.hIcon = icon as windows_sys::Win32::UI::WindowsAndMessaging::HICON;
+        let tip: Vec<u16> = "QuickFile\0".encode_utf16().collect();
+        for (i, c) in tip.iter().take(data.szTip.len()).enumerate() { data.szTip[i] = *c; }
+        let ok = Shell_NotifyIconW(NIM_ADD, &data);
+        log::info(format!("托盘安装：{}", ok != 0));
+    }
+}
+
+// ---------------- 文件操作 ----------------
+
+pub fn wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// ShellExecute 打开（目录会用资源管理器打开，文件走系统默认关联）。
+/// ShellExecute 会等待 shell 扩展 / 资源管理器响应，慢时可卡数秒；放到后台线程，
+/// 免得把 CPUI 的 UI 事件循环整个堵住（点「在资源管理器中打开」导致程序假死）。
+pub fn shell_open(path: &str) -> bool {
+    let path = path.to_string();
+    std::thread::spawn(move || unsafe {
+        let p = wide(&path);
+        let verb = wide("open");
+        ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), p.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+    });
+    true
+}
+
+/// 用指定程序和参数执行命令，异步避免阻塞 UI。
+pub fn open_with_args(app_path: &str, args: &str) -> bool {
+    let app_path = app_path.trim().replace('/', "\\");
+    if app_path.is_empty() { return false; }
+    let args = args.to_string();
+    std::thread::spawn(move || unsafe {
+        let app = wide(&app_path);
+        let verb = wide("open");
+        let params = wide(&args);
+        ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), app.as_ptr(), params.as_ptr(), std::ptr::null(), SW_SHOWNORMAL);
+    });
+    true
+}
+
+/// 用指定程序打开文件（参数自动加双引号），异步避免阻塞 UI。
+pub fn open_with_app(app_path: &str, file_path: &str) -> bool {
+    let arg = format!("\"{}\"", file_path.replace('/', "\\"));
+    open_with_args(app_path, &arg)
+}
+
+/// 用 Windows 画图打开图片编辑，异步避免阻塞 UI。
+pub fn edit_in_paint(path: &str) -> bool {
+    open_with_app("mspaint.exe", path)
+}
+
+/// 在指定目录打开系统 PowerShell，异步避免阻塞 UI。
+pub fn open_powershell(dir: &str) -> bool {
+    let dir = dir.replace('/', "\\");
+    std::thread::spawn(move || unsafe {
+        let app = wide("powershell.exe");
+        let verb = wide("open");
+        let cwd = wide(&dir);
+        ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), app.as_ptr(), std::ptr::null(), cwd.as_ptr(), SW_SHOWNORMAL);
+    });
+    true
+}
+
+/// 打开文件所在目录并选中（资源管理器风格）。同样异步，避免卡 UI。
+pub fn open_location(path: &str) -> bool {
+    let path = path.replace('/', "\\");
+    std::thread::spawn(move || unsafe {
+        let explorer = wide("explorer.exe");
+        let verb = wide("open");
+        let sel = format!("/select,\"{}\"", path);
+        let params = wide(&sel);
+        ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), explorer.as_ptr(), params.as_ptr(), std::ptr::null(), SW_SHOWNORMAL);
+    });
+    true
+}
+
+fn delete_impl(paths: &[String], allow_undo: bool) -> bool {
+    if paths.is_empty() { return false; }
+    let mut buf: Vec<u16> = Vec::new();
+    for p in paths { buf.extend(wide(&p.replace('/', "\\"))); } // 每个路径后已有 \0
+    buf.push(0); // 双 \0 结尾
+    unsafe {
+        let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
+        op.hwnd = std::ptr::null_mut();
+        op.wFunc = FO_DELETE;
+        op.pFrom = buf.as_ptr();
+        op.fFlags = if allow_undo { FOF_ALLOWUNDO as u16 } else { 0 };
+        SHFileOperationW(&mut op) == 0 && op.fAnyOperationsAborted == 0
+    }
+}
+
+/// 删除到回收站（FOF_ALLOWUNDO），支持多选。
+pub fn recycle(paths: &[String]) -> bool {
+    delete_impl(paths, true)
+}
+
+/// 彻底删除（不进回收站），保留系统自带删除确认弹窗。
+pub fn delete_permanently(paths: &[String]) -> bool {
+    delete_impl(paths, false)
+}
+
+/// 把文件路径列表写到剪贴板为 CF_HDROP（资源管理器 Ctrl+C 的格式，可以粘贴到别处）。
+pub fn copy_files(paths: &[String]) -> bool {
+    if paths.is_empty() { return false; }
+    unsafe {
+        // DROPFILES: pFiles(4) + POINT{x,y}(8) + fNC(4) + fWide(4) = 20 字节。
+        let header = std::mem::size_of::<windows_sys::Win32::UI::Shell::DROPFILES>();
+        let wide_bytes: Vec<u16> = paths.iter().flat_map(|p| wide(&p.replace('/', "\\"))).collect();
+        let mut bytes: Vec<u8> = Vec::with_capacity(header + wide_bytes.len() * 2 + 2);
+        bytes.extend_from_slice(&(header as u32).to_le_bytes()); // pFiles
+        bytes.extend_from_slice(&0u32.to_le_bytes());            // pt.x
+        bytes.extend_from_slice(&0u32.to_le_bytes());            // pt.y
+        bytes.extend_from_slice(&0u32.to_le_bytes());            // fNC
+        bytes.extend_from_slice(&1u32.to_le_bytes());            // fWide = TRUE
+        for &w in &wide_bytes {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0, 0]); // 双 \0 结尾
+
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+        if h.is_null() { return false; }
+        let ptr = GlobalLock(h) as *mut u8;
+        if ptr.is_null() {
+            GlobalFree(h);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        GlobalUnlock(h);
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            GlobalFree(h);
+            return false;
+        }
+        EmptyClipboard();
+        let ret = SetClipboardData(CF_HDROP as u32, h);
+        CloseClipboard();
+        if ret.is_null() {
+            GlobalFree(h);
+            return false;
+        }
+        true
+    }
+}
+
+/// 从剪贴板读取 CF_HDROP 文件列表（资源管理器 Ctrl+C 后可在面板里 Ctrl+V 粘贴）。
+pub fn clipboard_files() -> Vec<String> {
+    let mut out = Vec::new();
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP as u32) == 0 {
+            return out;
+        }
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return out;
+        }
+        let hdrop = GetClipboardData(CF_HDROP as u32) as HDROP;
+        if !hdrop.is_null() {
+            let count = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0);
+            for idx in 0..count {
+                let len = DragQueryFileW(hdrop, idx, std::ptr::null_mut(), 0);
+                if len == 0 { continue; }
+                let mut buf = vec![0u16; (len as usize) + 1];
+                let got = DragQueryFileW(hdrop, idx, buf.as_mut_ptr(), buf.len() as u32);
+                if got > 0 {
+                    out.push(String::from_utf16_lossy(&buf[..got as usize]));
+                }
+            }
+        }
+        CloseClipboard();
+    }
+    out
+}
+
+/// 复制文本路径（Ctrl+Shift+C），每行一个。
+
+
+/// 从 Windows Shell 获取文件/文件夹在资源管理器中的图标（32×32 RGBA 字节）。
+pub fn shell_icon_rgba(path: &str) -> Option<(u32, u32, Vec<u8>)> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DeleteObject, GetDC,
+        GetDIBits, GetObjectW, ReleaseDC,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+
+    let wp = wide(&path.replace('/', "\\"));
+    unsafe {
+        let _ = OleInitialize(std::ptr::null());
+        let mut sfi: SHFILEINFOW = std::mem::zeroed();
+        let ok = SHGetFileInfoW(
+            wp.as_ptr(),
+            0,
+            &mut sfi,
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        if ok == 0 || sfi.hIcon.is_null() {
+            return None;
+        }
+        let mut ii: ICONINFO = std::mem::zeroed();
+        if GetIconInfo(sfi.hIcon, &mut ii) == 0 {
+            DestroyIcon(sfi.hIcon);
+            return None;
+        }
+        let mut bm: BITMAP = std::mem::zeroed();
+        let got_bm = if !ii.hbmColor.is_null() {
+            GetObjectW(
+                ii.hbmColor as _,
+                std::mem::size_of::<BITMAP>() as i32,
+                &mut bm as *mut _ as *mut _,
+            ) != 0
+        } else {
+            false
+        };
+        let result = if got_bm && bm.bmWidth > 0 && bm.bmHeight > 0 {
+            let w = bm.bmWidth as u32;
+            let h = bm.bmHeight as u32;
+            let hdc = GetDC(std::ptr::null_mut());
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32), // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            let lines = GetDIBits(
+                hdc,
+                ii.hbmColor,
+                0,
+                h,
+                buf.as_mut_ptr() as *mut _,
+                &mut bi,
+                DIB_RGB_COLORS,
+            );
+            let mut has_alpha = false;
+            if lines > 0 {
+                for px in buf.chunks_exact_mut(4) {
+                    px.swap(0, 2); // BGRA -> RGBA
+                    if px[3] != 0 {
+                        has_alpha = true;
+                    }
+                }
+                if !has_alpha && !ii.hbmMask.is_null() {
+                    let mut mask = vec![0u8; (w * h * 4) as usize];
+                    if GetDIBits(
+                        hdc,
+                        ii.hbmMask,
+                        0,
+                        h,
+                        mask.as_mut_ptr() as *mut _,
+                        &mut bi,
+                        DIB_RGB_COLORS,
+                    ) > 0
+                    {
+                        for (px, m) in buf.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+                            px[3] = if m[0] == 0 { 255 } else { 0 };
+                        }
+                    } else {
+                        for px in buf.chunks_exact_mut(4) {
+                            px[3] = 255;
+                        }
+                    }
+                }
+                ReleaseDC(std::ptr::null_mut(), hdc);
+                Some((w, h, buf))
+            } else {
+                ReleaseDC(std::ptr::null_mut(), hdc);
+                None
+            }
+        } else {
+            None
+        };
+        if !ii.hbmColor.is_null() { DeleteObject(ii.hbmColor as _); }
+        if !ii.hbmMask.is_null() { DeleteObject(ii.hbmMask as _); }
+        DestroyIcon(sfi.hIcon);
+        result
+    }
+}
+
+/// 检测隐藏 / 系统属性。std 的 metadata 不暴露这些位，用 GetFileAttributesW 补。
+pub fn hidden_flags(path: &Path) -> (bool, bool) {
+    let p: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let a = unsafe { GetFileAttributesW(p.as_ptr()) };
+    if a == u32::MAX { return (false, false); }
+    (a & FILE_ATTRIBUTE_HIDDEN != 0, a & FILE_ATTRIBUTE_SYSTEM != 0)
+}
+
+// ---------------- 文件拖出：交给 shell 的标准拖放（参考 Winc windows/drag.rs） ----------------
+
+// 关键点：SHDoDragDrop 必须在按住鼠标左键的同一线程同步调用，且 IDataObject 必须由 shell
+// 造出来（带 CF_HDROP）。之前放在独立线程用 DoDragDrop + SHCreateDataObject，鼠标捕获和 COM
+// 套间都不对，拖放根本起不来。这里改成 Winc 的做法：IShellItemArray.BindToHandler(BHID_DataObject)
+// 拿标准数据对象，再 SHDoDragDrop；浏览器上传框、资源管理器等外部程序都能识别。
+
+#[repr(C)]
+struct DropSource {
+    vtbl: *const IDropSourceVtbl,
+    refs: std::sync::atomic::AtomicI32,
+}
+#[repr(C)]
+struct IDropSourceVtbl {
+    query_interface: unsafe extern "system" fn(*mut DropSource, *const GUID, *mut *mut core::ffi::c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut DropSource) -> u32,
+    release: unsafe extern "system" fn(*mut DropSource) -> u32,
+    query_continue_drag: unsafe extern "system" fn(*mut DropSource, i32, u32) -> HRESULT,
+    give_feedback: unsafe extern "system" fn(*mut DropSource, i32, u32) -> HRESULT,
+}
+
+const MK_LBUTTON_U32: u32 = 0x0001;
+const MK_LBUTTON: usize = 0x0001;
+const IID_IUNKNOWN: GUID = GUID::from_u128(0x0000_0000_0000_0000_C000_000000000046);
+const IID_IDROPSOURCE: GUID = GUID::from_u128(0x0000_0121_0000_0000_C000_000000000046);
+const IID_IDATAOBJECT: GUID = GUID::from_u128(0x0000_010E_0000_0000_C000_000000000046);
+
+fn guid_eq(a: &GUID, b: &GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
+unsafe extern "system" fn ds_query_interface(
+    me: *mut DropSource, riid: *const GUID, out: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    unsafe {
+        if riid.is_null() || out.is_null() { return E_POINTER; }
+        let id = *riid;
+        if guid_eq(&id, &IID_IUNKNOWN) || guid_eq(&id, &IID_IDROPSOURCE) {
+            ds_add_ref(me);
+            *out = me as *mut core::ffi::c_void;
+            S_OK
+        } else {
+            *out = std::ptr::null_mut();
+            E_NOINTERFACE
+        }
+    }
+}
+unsafe extern "system" fn ds_add_ref(me: *mut DropSource) -> u32 {
+    unsafe { ((*me).refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1) as u32 }
+}
+unsafe extern "system" fn ds_release(me: *mut DropSource) -> u32 {
+    unsafe { ((*me).refs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) - 1) as u32 }
+}
+
+/// 松开鼠标时若还在自家窗口上则取消（避免自己拖自己），否则放下。
+unsafe extern "system" fn ds_query_continue_drag(
+    _me: *mut DropSource, escape_pressed: i32, key_state: u32,
+) -> HRESULT {
+    if escape_pressed != 0 { return DRAGDROP_S_CANCEL; }
+    if key_state & MK_LBUTTON_U32 == 0 {
+        if over_own_window() { return DRAGDROP_S_CANCEL; }
+        return DRAGDROP_S_DROP;
+    }
+    S_OK
+}
+
+unsafe extern "system" fn ds_give_feedback(
+    _me: *mut DropSource, _effect: i32, _state: u32,
+) -> HRESULT {
+    if !over_own_window() {
+        return DRAGDROP_S_USEDEFAULTCURSORS;
+    }
+    // IDC_NO 是系统预置光标，不需要模块句柄也不用释放。
+    unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_NO)); }
+    S_OK
+}
+
+static DS_VTBL: IDropSourceVtbl = IDropSourceVtbl {
+    query_interface: ds_query_interface,
+    add_ref: ds_add_ref,
+    release: ds_release,
+    query_continue_drag: ds_query_continue_drag,
+    give_feedback: ds_give_feedback,
+};
+
+/// 鼠标是否在本进程某个窗口上；按顶层窗口判断，嵌在窗口里的其他进程子窗口也算。
+fn over_own_window() -> bool {
+    let mut point = POINT { x: 0, y: 0 };
+    unsafe {
+        if GetCursorPos(&mut point) == 0 { return false; }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetAncestor(WindowFromPoint(point), GA_ROOT), &mut pid);
+        pid == GetCurrentProcessId()
+    }
+}
+
+/// 通过 IUnknown vtable 调 Release（windows-sys 只有裸接口，没有 helper）。
+unsafe fn release_com(ptr: *mut core::ffi::c_void) {
+    unsafe {
+        type ReleaseFn = unsafe extern "system" fn(*mut core::ffi::c_void) -> u32;
+        let vtbl = *(ptr as *const *const *const core::ffi::c_void);
+        let release: ReleaseFn = std::mem::transmute(*vtbl.add(2));
+        release(ptr);
+    }
+}
+
+/// 让 shell 造一个标准 IDataObject（含 CF_HDROP）：路径 → PIDL → IShellItemArray →
+/// BindToHandler(BHID_DataObject)。失败返回 None。
+unsafe fn shell_data_object(paths: &[String]) -> Option<*mut core::ffi::c_void> {
+    unsafe {
+        let mut pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
+        for p in paths {
+            let norm_p = p.replace('/', "\\");
+            let wp = wide(&norm_p);
+            let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+            let hr = SHParseDisplayName(wp.as_ptr(), std::ptr::null_mut(), &mut pidl, 0, std::ptr::null_mut());
+            if hr == S_OK && !pidl.is_null() {
+                pidls.push(pidl);
+            } else {
+                log::warn(format!("SHParseDisplayName 失败: hr=0x{:08x} path={}", hr as u32, norm_p));
+                for item in pidls.drain(..) { ILFree(item); }
+                return None;
+            }
+        }
+        if pidls.is_empty() { return None; }
+        let mut array: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hr = SHCreateShellItemArrayFromIDLists(
+            pidls.len() as u32,
+            pidls.as_ptr() as *const *const ITEMIDLIST,
+            &mut array,
+        );
+        for item in pidls { ILFree(item); }
+        if hr != S_OK || array.is_null() {
+            log::warn(format!("SHCreateShellItemArrayFromIDLists 失败: hr=0x{:08x}", hr as u32));
+            return None;
+        }
+
+        // IShellItemArray::BindToHandler 是 IUnknown 之后的第一个方法（vtable 索引 3）。
+        type BindFn = unsafe extern "system" fn(
+            *mut core::ffi::c_void, *mut core::ffi::c_void, *const GUID, *const GUID,
+            *mut *mut core::ffi::c_void,
+        ) -> HRESULT;
+        let vtbl = *(array as *const *const *const core::ffi::c_void);
+        let bind: BindFn = std::mem::transmute(*vtbl.add(3));
+        let mut data: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hr = bind(array, std::ptr::null_mut(), &BHID_DataObject, &IID_IDATAOBJECT, &mut data);
+        release_com(array);
+        if hr != S_OK || data.is_null() {
+            log::warn(format!("BindToHandler(BHID_DataObject) 失败: hr=0x{:08x}", hr as u32));
+            return None;
+        }
+        Some(data)
+    }
+}
+
+/// 把选中路径交给 shell 的标准拖放；必须在按住鼠标左键的同一线程同步调用。
+/// 拖放期间系统接管鼠标，返回后才有其它窗口消息；不要放到独立线程。
+pub fn drag_files(hwnd: HWND, paths: &[String]) -> bool {
+    if paths.is_empty() { return false; }
+    unsafe {
+        let _ = OleInitialize(std::ptr::null());
+        let Some(data) = shell_data_object(paths) else {
+            log::warn("拖放启动失败：无法构造 shell 数据对象");
+            return false;
+        };
+        let mut source = DropSource { vtbl: &DS_VTBL, refs: std::sync::atomic::AtomicI32::new(1) };
+        let mut effect: u32 = DROPEFFECT_COPY;
+        log::info(format!("启动文件拖出（SHDoDragDrop）：{} 项", paths.len()));
+        let hr = SHDoDragDrop(
+            hwnd,
+            data,
+            &mut source as *mut _ as *mut core::ffi::c_void,
+            DROPEFFECT_COPY,
+            &mut effect,
+        );
+        log::info(format!("文件拖出结束：hr=0x{:08x} effect={}", hr as u32, effect));
+        release_com(data);
+        true
+    }
+}
+
+// ---------------- 窗口层级 / 透明度 / 边距缩放 ----------------
+
+/// 桌面底层：挂到拥有 SHELLDLL_DefView 的那一层，排在桌面图标之后。
+/// 参考 weather-cpui 的做法（explorer 形态多，WorkerW 不可靠，直接认 DefView 宿主）。
+pub fn attach_to_desktop(title: &str) -> bool {
+    let hwnd = find_window_by_title(title);
+    if hwnd.is_null() { return false; }
+    unsafe {
+        struct Ctx { host: HWND, def: HWND }
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> windows_sys::Win32::Foundation::BOOL {
+            let ctx = unsafe { &mut *(lparam as *mut Ctx) };
+            let cls = wide("SHELLDLL_DefView");
+            let def = unsafe { FindWindowExW(hwnd, std::ptr::null_mut(), cls.as_ptr(), std::ptr::null()) };
+            if !def.is_null() { ctx.host = hwnd; ctx.def = def; return 0; }
+            1
+        }
+        let mut ctx = Ctx { host: std::ptr::null_mut(), def: std::ptr::null_mut() };
+        EnumWindows(Some(cb), &mut ctx as *mut _ as isize);
+        if ctx.host.is_null() {
+            let progman = FindWindowW(wide("Progman").as_ptr(), std::ptr::null());
+            let cls = wide("SHELLDLL_DefView");
+            let def = FindWindowExW(progman, std::ptr::null_mut(), cls.as_ptr(), std::ptr::null());
+            ctx = Ctx { host: progman, def };
+        }
+        if ctx.host.is_null() { log::warn("没找到 SHELLDLL_DefView 宿主"); return false; }
+
+        // 去标题/边框、设成 toolwindow + noactivate，保留透明/分层标志。
+        let style = GetWindowLongPtrW(hwnd, -16); // GWL_STYLE
+        const WS_CAPTION: isize = 0x00C0_0000;
+        const WS_THICKFRAME: isize = 0x0004_0000;
+        const WS_SYSMENU: isize = 0x0008_0000;
+        const WS_BORDER: isize = 0x0080_0000;
+        const WS_DLGFRAME: isize = 0x0040_0000;
+        let remove = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_BORDER | WS_DLGFRAME;
+        let new_style = style & !remove;
+        if new_style != style { SetWindowLongPtrW(hwnd, -16, new_style); }
+        let ex = GetWindowLongPtrW(hwnd, -20); // GWL_EXSTYLE
+        const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+        const WS_EX_NOACTIVATE: isize = 0x0800_0000;
+        const WS_EX_APPWINDOW: isize = 0x0004_0000;
+        const WS_EX_TOPMOST: isize = 0x0000_0008;
+        let new_ex = (ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & !(WS_EX_APPWINDOW | WS_EX_TOPMOST);
+        if new_ex != ex { SetWindowLongPtrW(hwnd, -20, new_ex); }
+
+        if GetParent(hwnd) != ctx.host { SetParent(hwnd, ctx.host); }
+        SetWindowPos(hwnd, ctx.def, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        log::info("已挂到桌面图标层下层");
+        true
+    }
+}
+
+fn class_name_of(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) } as usize;
+    String::from_utf16_lossy(&buf[..n.min(buf.len())])
+}
+
+fn window_text_of(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) } as usize;
+    String::from_utf16_lossy(&buf[..n.min(buf.len())])
+}
+
+fn norm(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace())
+        .flat_map(|c| c.to_lowercase()).collect()
+}
+
+/// 本进程顶层窗口里按标题找主窗口（排除托盘消息窗口）。
+pub fn find_window_by_title(title: &str) -> HWND {
+    struct Ctx { pid: u32, tray_class: String, target: String, exact: Vec<HWND>, any: Vec<HWND> }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> windows_sys::Win32::Foundation::BOOL {
+        let ctx = unsafe { &mut *(lparam as *mut Ctx) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid != ctx.pid { return 1; }
+        let cls = class_name_of(hwnd);
+        let text = window_text_of(hwnd);
+        // 排除托盘消息窗和不可见窗口。
+        if cls == ctx.tray_class || text.is_empty() { return 1; }
+        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) } == 0 { return 1; }
+        ctx.any.push(hwnd);
+        if !ctx.target.is_empty() && norm(&text).contains(&ctx.target) {
+            ctx.exact.push(hwnd);
+        }
+        1
+    }
+    let tray_class: String = CLASS[..CLASS.len()-1]
+        .iter().map(|&u| char::from_u32(u as u32).unwrap_or('?')).collect();
+    let mut ctx = Ctx {
+        pid: unsafe { GetCurrentProcessId() },
+        tray_class,
+        target: norm(title),
+        exact: Vec::new(),
+        any: Vec::new(),
+    };
+    unsafe { EnumWindows(Some(cb), &mut ctx as *mut _ as isize) };
+    // 标题精确匹配优先；拿不到就退回任意可见顶层窗口（winit 标题可能是英文名或空）。
+    let hwnd = ctx.exact.first().or_else(|| ctx.any.first())
+        .copied().unwrap_or(std::ptr::null_mut());
+    log::info(format!("找主窗口：{}", if hwnd.is_null() { "未找到".into() } else { format!("hwnd={}", hwnd as usize) }));
+    hwnd
+}
+
+#[allow(dead_code)]
+pub fn is_window_visible(hwnd: HWND) -> bool {
+    if hwnd.is_null() { return false; }
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) != 0 }
+}
+
+pub fn apply_layer(hwnd: HWND, opacity: f32, bottom: bool) {
+    if hwnd.is_null() { return; }
+    unsafe {
+        const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+        const WS_EX_APPWINDOW: isize = 0x0004_0000;
+        let alpha = (opacity.clamp(0.05, 1.0) * 255.0) as u8;
+        let ex = GetWindowLongPtrW(hwnd, -20); // GWL_EXSTYLE
+        let was_tool = (ex & WS_EX_TOOLWINDOW) != 0 && (ex & WS_EX_APPWINDOW) == 0;
+        let new_ex = (ex | (WS_EX_LAYERED as isize) | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+        if new_ex != ex {
+            SetWindowLongPtrW(hwnd, -20, new_ex);
+        }
+        SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+        if !was_tool {
+            // 隐藏并重新显示一次（不抢焦点），通知任务栏立即移除按钮。
+            ShowWindow(hwnd, SW_HIDE);
+            ShowWindow(hwnd, SW_SHOWNA);
+            SetWindowPos(
+                hwnd, std::ptr::null_mut(), 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        if bottom {
+            SetWindowPos(
+                hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+/// 无边框窗口边缘调整大小：给 CPUI 的窗口挂一个子类过程，拦截 WM_NCHITTEST，
+/// 指针落在窗口边缘的 6px 内时返回 HTLEFT/HTTOPRIGHT 等，让系统接管拖动改尺寸。
+/// CPUI 自己用 WM_NCHITTEST 做鼠标穿透/拖动，这里只在配置了 resize_edges 时启用。
+pub fn install_resize_subclass(hwnd: HWND, resize_edges: bool) {
+    if hwnd.is_null() { return; }
+    RESIZE_EDGES.store(resize_edges, std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        let old = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        if old == 0 { return; }
+        let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, resize_subclass as *const () as usize as isize);
+        OLD_PROC.store(old as usize, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+static RESIZE_EDGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+static OLD_PROC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const EDGE: i32 = 6;
+
+unsafe extern "system" fn resize_subclass(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    const WM_SHOWWINDOW: u32 = 0x0018;
+    const WM_STYLECHANGING: u32 = 0x007C;
+    const WM_SYSCOMMAND: u32 = 0x0112;
+    const SC_KEYMENU: usize = 0xF100;
+    const WS_EX_TOOLWINDOW_U32: u32 = 0x0000_0080;
+    const WS_EX_APPWINDOW_U32: u32 = 0x0004_0000;
+    match msg {
+        // 无边框窗口按 Alt 不进入系统菜单循环，避免吞掉第二次 Alt 或抢焦点。
+        WM_SYSCOMMAND if (wparam & 0xFFF0) == SC_KEYMENU && lparam == 0 => {
+            return 0;
+        }
+        WM_STYLECHANGING if wparam == (-20isize) as usize && lparam != 0 => {
+            #[repr(C)]
+            struct StyleStruct { _style_old: u32, style_new: u32 }
+            let ss = unsafe { &mut *(lparam as *mut StyleStruct) };
+            ss.style_new = (ss.style_new | WS_EX_TOOLWINDOW_U32) & !WS_EX_APPWINDOW_U32;
+        }
+        WM_SHOWWINDOW if wparam != 0 => {
+            unsafe {
+                let ex = GetWindowLongPtrW(hwnd, -20);
+                let want = (ex | (WS_EX_TOOLWINDOW_U32 as isize)) & !(WS_EX_APPWINDOW_U32 as isize);
+                if want != ex {
+                    SetWindowLongPtrW(hwnd, -20, want);
+                }
+            }
+        }
+        WM_NCHITTEST if RESIZE_EDGES.load(std::sync::atomic::Ordering::Relaxed) => {
+            let x = (lparam as i16) as i32;
+            let y = ((lparam >> 16) as i16) as i32;
+            let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
+                let hit = hit_edge(x, y, &rect);
+                if hit != 0 { return hit as LRESULT; }
+            }
+        }
+        WM_LBUTTONDOWN => {
+            // 记录客户区起点；是否真的拖放要等移动超过阈值再判断。
+            let x = (lparam as i16) as i32;
+            let y = ((lparam >> 16) as i16) as i32;
+            if point_in_drag_zone(hwnd, x, y) {
+                *DRAG_ORIGIN.lock().unwrap() = Some((x, y));
+                *DRAG_STARTED.lock().unwrap() = false;
+            }
+        }
+        WM_MOUSEMOVE => {
+            if wparam & MK_LBUTTON != 0 && !*DRAG_STARTED.lock().unwrap() {
+                let origin = *DRAG_ORIGIN.lock().unwrap();
+                if let Some((ox, oy)) = origin {
+                    let x = (lparam as i16) as i32;
+                    let y = ((lparam >> 16) as i16) as i32;
+                    if (x - ox).abs() >= 5 || (y - oy).abs() >= 5 {
+                        // 有选中文件才启动拖放，否则视为普通选择/滚动。
+                        let paths = DRAG_FILES.lock().map(|g| g.clone()).unwrap_or_default();
+                        if !paths.is_empty() {
+                            *DRAG_STARTED.lock().unwrap() = true;
+                            *DRAG_ORIGIN.lock().unwrap() = None;
+                            // 释放 winit 的鼠标捕获；随后在同线程同步调用 SHDoDragDrop，
+                            // 由 shell 接管鼠标，winit 的其它事件在返回后才派发。
+                            unsafe { ReleaseCapture(); };
+                            drag_files(hwnd, &paths);
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+        WM_LBUTTONUP => {
+            *DRAG_ORIGIN.lock().unwrap() = None;
+            *DRAG_STARTED.lock().unwrap() = false;
+        }
+        _ => {}
+    }
+    let old = OLD_PROC.load(std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::CallWindowProcW(
+            std::mem::transmute::<usize, WNDPROC>(old),
+            hwnd, msg, wparam, lparam,
+        )
+    }
+}
+
+/// 判断客户区物理像素点是否可发起文件拖出。
+/// 之前要求精确落在 UI 逻辑矩形内，逻辑坐标与物理像素的换算（DPI / CPUI zoom）稍有偏差
+/// 就完全不触发，这是「拖不出去」的主因。改为：有选中文件时，工具栏以下的整个文件区都可拖，
+/// 只对顶部工具栏（标题/刷新/设置/关闭那一行）留白，避免和窗口拖动冲突。
+fn point_in_drag_zone(hwnd: HWND, _x: i32, y: i32) -> bool {
+    let dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
+    let scale = (dpi / 96.0).max(1.0);
+    let zones = DRAG_ZONES.lock().map(|g| g.clone()).unwrap_or_default();
+    // 文件区最上方的 y（逻辑像素），往上留一点余量覆盖表头/卡片内边距。
+    let top = zones.iter().map(|&(_, zy, _, _)| zy).fold(f32::INFINITY, f32::min);
+    let top_logical = if top.is_finite() { (top - 24.0).max(0.0) } else { 60.0 };
+    y as f32 >= top_logical * scale
+}
+
+fn hit_edge(x: i32, y: i32, r: &RECT) -> u32 {
+    let (l, t, rr, b) = (r.left, r.top, r.right, r.bottom);
+    let in_x = x >= l - EDGE && x <= rr + EDGE;
+    let in_y = y >= t - EDGE && y <= b + EDGE;
+    if !in_x || !in_y { return 0; }
+    let left = (x - l).abs() <= EDGE;
+    let right = (x - rr).abs() <= EDGE;
+    let top = (y - t).abs() <= EDGE;
+    let bottom = (y - b).abs() <= EDGE;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => HTTOPLEFT,
+        (_, true, true, _) => HTTOPRIGHT,
+        (true, _, _, true) => HTBOTTOMLEFT,
+        (_, true, _, true) => HTBOTTOMRIGHT,
+        (true, _, _, _) => HTLEFT,
+        (_, true, _, _) => HTRIGHT,
+        (_, _, true, _) => HTTOP,
+        (_, _, _, true) => HTBOTTOM,
+        _ => 0,
+    }
+}
+
+// ---------------- 目录变化监听 ----------------
+
+pub struct DirWatcher {
+    pub rx: Receiver<NativeEvent>,
+    stop_event: HANDLE,
+}
+
+impl Drop for DirWatcher {
+    fn drop(&mut self) {
+        if !self.stop_event.is_null() {
+            unsafe {
+                SetEvent(self.stop_event);
+                CloseHandle(self.stop_event);
+            }
+        }
+    }
+}
+
+/// 为每个启用文件夹开一个监听线程；任一变化往 channel 送一个事件（合并风暴）。
+pub fn watch_dirs(paths: Vec<String>) -> DirWatcher {
+    let (tx, rx) = channel();
+    let stop_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    let stop_raw = stop_event as usize;
+    for path in paths {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let p = wide(&path);
+            let handle = unsafe {
+                FindFirstChangeNotificationW(p.as_ptr(), 0, FILE_NOTIFY_CHANGE_ALL)
+            };
+            if handle.is_null() || handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+                log::warn(format!("监听目录失败：{path}"));
+                return;
+            }
+            let stop = stop_raw as HANDLE;
+            loop {
+                if stop.is_null() {
+                    if unsafe { WaitForSingleObject(handle, u32::MAX) } != WAIT_OBJECT_0 { break; }
+                } else {
+                    let handles = [handle, stop];
+                    let res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) };
+                    if res != WAIT_OBJECT_0 { break; }
+                }
+                let _ = tx.send(NativeEvent::DirChanged);
+                wake_app();
+                if unsafe { FindNextChangeNotification(handle) } == 0 { break; }
+            }
+            unsafe { CloseHandle(handle); }
+        });
+    }
+    DirWatcher { rx, stop_event }
+}
+
+/// 把当前屏幕鼠标坐标转换为指定窗口客户区的逻辑像素坐标（外部拖放时 winit 不一定会先发 CursorMoved）。
+pub fn cursor_client_logical(hwnd_raw: usize) -> Option<(f32, f32)> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    let hwnd = hwnd_raw as HWND;
+    let mut pt = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut pt) } == 0 {
+        return None;
+    }
+    if unsafe { ScreenToClient(hwnd, &mut pt) } == 0 {
+        return None;
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
+    let scale = if dpi > 0.0 { (dpi / 96.0).max(1.0) } else { 1.0 };
+    Some((pt.x as f32 / scale, pt.y as f32 / scale))
+}
+
+const AUTO_START_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const AUTO_START_VALUE_NAME: &str = "QuickFile";
+
+fn extract_command_path(cmd: &str) -> &str {
+    let trimmed = cmd.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    }
+}
+
+/// 查询当前 exe 是否已写入当前用户的 Windows 开机自启项（HKCU\...\Run）。
+pub fn is_auto_start_enabled() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe_str = exe.to_string_lossy();
+    let subkey = wide(AUTO_START_SUBKEY);
+    let name = wide(AUTO_START_VALUE_NAME);
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) != ERROR_SUCCESS {
+            return false;
+        }
+        let mut reg_type: u32 = 0;
+        let mut cb_data: u32 = 0;
+        let status = RegQueryValueExW(
+            hkey,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut cb_data,
+        );
+        if status != ERROR_SUCCESS || reg_type != REG_SZ || cb_data < 2 {
+            RegCloseKey(hkey);
+            return false;
+        }
+        let mut buf = vec![0u16; (cb_data as usize + 1) / 2];
+        let status = RegQueryValueExW(
+            hkey,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut cb_data,
+        );
+        RegCloseKey(hkey);
+        if status != ERROR_SUCCESS {
+            return false;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let val = String::from_utf16_lossy(&buf[..len]);
+        extract_command_path(&val).eq_ignore_ascii_case(&exe_str)
+    }
+}
+
+/// 开启或关闭当前用户的 Windows 开机自启（写/删 HKCU\...\Run\QuickFile）。
+pub fn set_auto_start(enabled: bool) -> bool {
+    let subkey = wide(AUTO_START_SUBKEY);
+    let name = wide(AUTO_START_VALUE_NAME);
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if enabled {
+            let Ok(exe) = std::env::current_exe() else {
+                return false;
+            };
+            let cmd = format!("\"{}\"", exe.to_string_lossy());
+            let val = wide(&cmd);
+            if RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            ) != ERROR_SUCCESS
+            {
+                return false;
+            }
+            let bytes = (val.len() * std::mem::size_of::<u16>()) as u32;
+            let status = RegSetValueExW(
+                hkey,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                val.as_ptr() as *const u8,
+                bytes,
+            );
+            RegCloseKey(hkey);
+            status == ERROR_SUCCESS
+        } else {
+            let status = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey);
+            if status == ERROR_FILE_NOT_FOUND {
+                return true;
+            }
+            if status != ERROR_SUCCESS {
+                return false;
+            }
+            let status = RegDeleteValueW(hkey, name.as_ptr());
+            RegCloseKey(hkey);
+            status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_hit_corners() {
+        let r = RECT { left: 10, top: 10, right: 100, bottom: 100 };
+        assert_eq!(hit_edge(10, 10, &r), HTTOPLEFT);
+        assert_eq!(hit_edge(100, 100, &r), HTBOTTOMRIGHT);
+        assert_eq!(hit_edge(55, 10, &r), HTTOP);
+        assert_eq!(hit_edge(10, 55, &r), HTLEFT);
+        assert_eq!(hit_edge(55, 55, &r), 0);
+        assert_eq!(hit_edge(-100, -100, &r), 0);
+    }
+
+    #[test]
+    fn dropfiles_layout() {
+        // DROPFILES 头是 20 字节；fWide 在偏移 16（fNC 之后）。
+        assert_eq!(std::mem::size_of::<windows_sys::Win32::UI::Shell::DROPFILES>(), 20);
+    }
+}

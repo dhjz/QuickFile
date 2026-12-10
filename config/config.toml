@@ -1,0 +1,70 @@
+# QuickFile（速览文件 · 快捷桌面文件箱）配置。exe 同目录，没有就照这份生成；改完重启生效。
+# 运行时的窗口位置、文件夹增删、暂存区等状态写 config.json（exe 同目录），不用改这里。
+# 开机自启由界面「设置」里的开关控制，直接读写 Windows 注册表：
+#   HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run（键名：QuickFile）
+
+# 窗口标题
+title = "速览文件"
+
+# 窗口默认大小 / 最小大小（逻辑像素）
+width = 400
+height = 600
+min_width = 200
+min_height = 300
+
+# 窗口透明度 0.0（全透）~ 1.0（不透明），默认不透明
+opacity = 1.0
+
+# 窗口层级：topmost（置顶，默认）/ normal / bottom（桌面图标下层）
+z_order = "topmost"
+
+# 无边框透明窗口：true 时窗口四边/四角可拖动调整大小（默认开）
+resize_edges = true
+
+# 字体大小（整数像素，10~24，默认 13）；界面里调完实时生效
+font_size = 13
+
+# 窗口整体边距（逻辑像素），1~24；控制内容与窗口四边的距离，不是卡片内部间距
+padding = 8
+
+# 文件显示模式：list（列表，默认）/ icons（图标 + 文件名，悬停显示修改时间和大小）
+# 界面里切换后会记住，不用手动改这里
+view_mode = "list"
+
+# 图标模式下每个 item 的宽度（逻辑像素），48~200，默认 82
+icon_item_width = 82
+
+# 是否在文件夹标题上显示该文件夹的总大小（递归统计，目录多时会有一次扫描开销）
+show_folder_size = false
+
+# 全局显示/隐藏快捷键。写法：修饰键+键名，如 alt+q / ctrl+alt+f9
+hotkey_toggle = "alt+q"
+
+# 再次双击 exe 时：restore = 恢复到窗口上次显示/隐藏状态；show = 只显示主窗口
+relaunch = "restore"
+
+# 文件变化自动刷新：true 开启 FS 监听（Win32 FindFirstChangeNotification）+ 每秒兜底轮询
+auto_refresh = true
+
+# 是否显示隐藏文件 / 系统文件（默认显示）
+show_hidden = true
+
+# 是否使用 Windows 资源管理器文件图标（默认开启；关闭则使用内置矢量图标）
+system_icons = true
+
+# Notepad++ 可执行文件路径（右键文件显示「用 Notepad++ 打开」；留空则不显示）
+notepadpp = "E:\\Program Files\\Notepad++\\notepad++.exe"
+
+# Bandizip 可执行文件路径（右键压缩包显示「Bandizip 自动解压」；留空则不显示）
+bandizip = "E:\\Program Files (x86)\\BindZip\\Bandizip.exe"
+
+# 右键自定义菜单使用的 Shell 动词。命令行里 %1 替换为选中的文件路径（支持多个文件，逐个执行）。
+# 内置动作（open / open_location / copy / copy_path / delete / rename）不必写在这里。
+# 例："用 VS Code 打开" = "code %1"，注意 toml 字符串里的反斜杠要写两次。
+[[menu]]
+label = "用 VS Code 打开"
+command = "code %1"
+
+[[menu]]
+label = "用记事本打开"
+command = "notepad %1"

@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg3" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="goldBack3" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#B45309"/>
+    </linearGradient>
+    <linearGradient id="goldFront3" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="45%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="orbit3" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 底座 -->
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#bg3)"/>
+  <rect x="18" y="18" width="220" height="220" rx="50" fill="none" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="2"/>
+
+  <!-- 暖金文件夹背板 -->
+  <path d="M50 80 C50 69 59 60 70 60 L108 60 C114 60 119 63 123 68 L131 78 L186 78 C197 78 206 87 206 98 L206 178 C206 189 197 198 186 198 L70 198 C59 198 50 189 50 178 Z"
+        fill="url(#goldBack3)"/>
+
+  <!-- 文件夹前盖 -->
+  <rect x="46" y="94" width="164" height="106" rx="22" fill="url(#goldFront3)"/>
+  <rect x="47" y="95" width="162" height="104" rx="21" fill="none" stroke="#FEF08A" stroke-opacity="0.55" stroke-width="2"/>
+
+  <!-- 斜切时空星轨 -->
+  <ellipse cx="128" cy="144" rx="68" ry="24" transform="rotate(-24 128 144)"
+           fill="none" stroke="url(#orbit3)" stroke-width="7" stroke-linecap="round"/>
+
+  <!-- 轨道星点 -->
+  <circle cx="186" cy="118" r="8" fill="#67E8F9"/>
+  <circle cx="70" cy="170" r="6" fill="#38BDF8"/>
+
+  <!-- 中心四角星芒（代表“时空/效率”） -->
+  <path d="M128 118 L134 138 L154 144 L134 150 L128 170 L122 150 L102 144 L122 138 Z"
+        fill="#FFFFFF"/>
+</svg>
