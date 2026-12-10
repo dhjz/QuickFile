@@ -1,5 +1,7 @@
 # QuickFile · 速览文件（快捷桌面文件箱）
 
+> A lightweight, pure CPU-rendered Windows desktop file shelf (~3 MB binary, <10 MB RAM, no WebView2) featuring grouped folders, global hotkeys, Explorer-style drag & drop, and a file staging tray.
+
 **QuickFile（速览文件）** 是一款纯 CPU 渲染的轻量 Windows 桌面文件面板（单文件约 3MB、内存占用 < 10MB，无需 WebView2）。支持多文件夹分组悬浮展示、列表/图标双视图、全局热键呼出与开机自启，并提供与资源管理器一致的拖拽、多选、右键菜单及底部文件暂存区。
 
 - GitHub 仓库：<https://github.com/dhjz/QuickFile>
