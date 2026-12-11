@@ -1094,14 +1094,14 @@ impl FilesApp {
                         let mut rule = self.sort_edits.get(i).copied().unwrap_or_default();
                         let options: Vec<(SortKey, &'static str)> = SortRule::ALL.iter()
                             .map(|(label, key)| (*key, *label)).collect();
-                        if ui.select(&mut rule.key, &options).small().w(74).changed() {
+                        if ui.select(&mut rule.key, &options).small().w(68).changed() {
                             if let Some(slot) = self.sort_edits.get_mut(i) { *slot = rule; }
                             if let Some(folder) = self.settings.folders.get_mut(i) { folder.sort.key = rule.key; }
                             self.persist();
                             self.refresh_one(i);
                         }
                         let orders = [(SortOrder::Asc, "正序"), (SortOrder::Desc, "倒序")];
-                        if ui.select(&mut rule.order, &orders).small().w(74).changed() {
+                        if ui.select(&mut rule.order, &orders).small().w(68).changed() {
                             if let Some(slot) = self.sort_edits.get_mut(i) { *slot = rule; }
                             if let Some(folder) = self.settings.folders.get_mut(i) { folder.sort.order = rule.order; }
                             self.persist();
@@ -2260,15 +2260,8 @@ impl App for FilesApp {
             });
             self.waker = Some(waker);
         }
-        let is_vis = app.is_window_visible(main_window());
-        self.sys_visible.store(is_vis, std::sync::atomic::Ordering::Relaxed);
-        if is_vis {
-            #[cfg(windows)]
-            {
-                self.sys_stats = win::shared_sys_stats();
-            }
-        }
-
+        #[allow(unused_mut)]
+        let mut just_shown = false;
         #[cfg(windows)]
         {
             let mut events = Vec::new();
@@ -2291,6 +2284,7 @@ impl App for FilesApp {
                             app.show_window(main_window());
                             app.focus_window(main_window());
                             self.settings.window_visible = true;
+                            just_shown = true;
                             self.persist();
                         }
                     }
@@ -2300,6 +2294,7 @@ impl App for FilesApp {
                             app.show_window(main_window());
                             app.focus_window(main_window());
                             self.settings.window_visible = true;
+                            just_shown = true;
                         } else {
                             app.focus_window(main_window());
                         }
@@ -2322,6 +2317,7 @@ impl App for FilesApp {
                                 app.show_window(main_window());
                                 app.focus_window(main_window());
                                 self.settings.window_visible = true;
+                                just_shown = true;
                                 self.persist();
                             }
                         }
@@ -2334,6 +2330,7 @@ impl App for FilesApp {
                             if !app.is_window_visible(main_window()) {
                                 app.show_window(main_window());
                                 self.settings.window_visible = true;
+                                just_shown = true;
                             }
                             app.focus_window(main_window());
                         }
@@ -2353,6 +2350,17 @@ impl App for FilesApp {
                         }
                     },
                 }
+            }
+        }
+
+        // 在处理完显示/隐藏事件之后再同步可见状态与系统采样，避免 show_window 当帧
+        // `is_window_visible` 仍为 false 导致 `sys_visible` 保持 false、2 秒定时唤醒停摆。
+        let is_vis = app.is_window_visible(main_window()) || just_shown;
+        self.sys_visible.store(is_vis, std::sync::atomic::Ordering::Relaxed);
+        if is_vis {
+            #[cfg(windows)]
+            {
+                self.sys_stats = win::shared_sys_stats();
             }
         }
 
