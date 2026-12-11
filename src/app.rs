@@ -245,6 +245,13 @@ pub struct FilesApp {
     rename_index: Option<usize>,
     rename_text: String,
     pending_open_rename: bool,
+    /// 快速新建文件/文件夹弹窗
+    new_item_folder: Option<usize>,
+    new_item_kind: Option<crate::create::NewKind>,
+    new_item_name: String,
+    new_item_error: Option<String>,
+    pending_open_new_item: bool,
+    new_item_select_stem: bool,
     /// 粘贴/拖入同名冲突弹窗
     paste_conflict: Option<PasteConflict>,
     pending_open_conflict: bool,
@@ -350,6 +357,12 @@ impl FilesApp {
             rename_index: None,
             rename_text: String::new(),
             pending_open_rename: false,
+            new_item_folder: None,
+            new_item_kind: None,
+            new_item_name: String::new(),
+            new_item_error: None,
+            pending_open_new_item: false,
+            new_item_select_stem: false,
             paste_conflict: None,
             pending_open_conflict: false,
             sha256_dialog: None,
@@ -649,6 +662,17 @@ impl FilesApp {
         });
         #[cfg(not(windows))]
         self.set_status(format!("资源管理器打开：{path}"));
+    }
+
+    fn queue_open_in_terminal(&mut self, path: &str) {
+        #[cfg(windows)]
+        self.pending.push(PendingAction {
+            kind: MenuAction::OpenInTerminal,
+            paths: vec![path.to_string()],
+            new_name: String::new(),
+        });
+        #[cfg(not(windows))]
+        self.set_status(format!("在终端打开：{path}"));
     }
 
     /// ui 外执行 Ctrl+C / Ctrl+Shift+C / 删除 / 重命名 / 右键动作。
@@ -1100,12 +1124,44 @@ impl FilesApp {
                             self.persist();
                             self.refresh_one(i);
                         }
-                        let orders = [(SortOrder::Asc, "正序"), (SortOrder::Desc, "倒序")];
-                        if ui.select(&mut rule.order, &orders).small().w(68).changed() {
+                        let (order_icon, order_tip) = match rule.order {
+                            SortOrder::Asc => (IconName::ChevronUp, "当前：正序（点击切换为倒序）"),
+                            SortOrder::Desc => (IconName::ChevronDown, "当前：倒序（点击切换为正序）"),
+                        };
+                        if ui.button("").icon(order_icon).icon_only().small()
+                            .tooltip(order_tip).clicked()
+                        {
+                            rule.order = match rule.order {
+                                SortOrder::Asc => SortOrder::Desc,
+                                SortOrder::Desc => SortOrder::Asc,
+                            };
                             if let Some(slot) = self.sort_edits.get_mut(i) { *slot = rule; }
                             if let Some(folder) = self.settings.folders.get_mut(i) { folder.sort.order = rule.order; }
                             self.persist();
                             self.refresh_one(i);
+                        }
+                        // 「快速新建」按钮 + 下拉类型菜单（仅目录可用时显示）。
+                        if available {
+                            let add_resp = ui.button("").icon(IconName::Plus).icon_only().small()
+                                .tooltip("快速新建").response();
+                            ui.dropdown_menu(&add_resp).align(cpui::Align::End).children(|ui| {
+                                for (gi, group) in crate::create::NewKind::MENU_GROUPS.iter().enumerate() {
+                                    if gi > 0 {
+                                        ui.menu_separator();
+                                    }
+                                    for &kind in *group {
+                                        if ui.menu_item(kind.label()).icon(kind.icon()).clicked() {
+                                            let dir = std::path::Path::new(&path);
+                                            self.new_item_folder = Some(i);
+                                            self.new_item_kind = Some(kind);
+                                            self.new_item_name = crate::create::default_name(dir, kind);
+                                            self.new_item_error = None;
+                                            self.pending_open_new_item = true;
+                                            self.new_item_select_stem = true;
+                                        }
+                                    }
+                                }
+                            });
                         }
                         // 「在资源管理器中打开」优先打开当前选中的项；没选中就打开添加的根文件夹。
                         let selected = self.selected_paths(i);
@@ -1117,24 +1173,33 @@ impl FilesApp {
                         {
                             self.queue_open_in_explorer(&explorer_target);
                         }
-                        if ui.button("").icon(IconName::ArrowUp).icon_only().small()
-                            .tooltip("上移").clicked()
-                        {
-                            if self.settings.move_folder(i, true) { self.persist(); self.rebuild_lists(); }
+                        if available {
+                            if ui.button("").icon(IconName::Terminal).icon_only().small()
+                                .tooltip("在 PowerShell 中打开当前文件夹").clicked()
+                            {
+                                self.queue_open_in_terminal(&path);
+                            }
                         }
-                        if ui.button("").icon(IconName::ArrowDown).icon_only().small()
-                            .tooltip("下移").clicked()
-                        {
-                            if self.settings.move_folder(i, false) { self.persist(); self.rebuild_lists(); }
-                        }
-                        if ui.button("").icon(IconName::Trash).icon_only().small().danger()
-                            .tooltip("移除文件夹").clicked()
-                        {
-                            // 只移除配置，不删磁盘文件。
-                            self.settings.folders.remove(i);
-                            self.persist();
-                            self.rebuild_lists();
-                            return;
+                        if self.settings.folders.len() > 1 {
+                            if ui.button("").icon(IconName::ArrowUp).icon_only().small()
+                                .tooltip("上移").clicked()
+                            {
+                                if self.settings.move_folder(i, true) { self.persist(); self.rebuild_lists(); }
+                            }
+                            if ui.button("").icon(IconName::ArrowDown).icon_only().small()
+                                .tooltip("下移").clicked()
+                            {
+                                if self.settings.move_folder(i, false) { self.persist(); self.rebuild_lists(); }
+                            }
+                            if ui.button("").icon(IconName::Trash).icon_only().small().danger()
+                                .tooltip("移除文件夹").clicked()
+                            {
+                                // 只移除配置，不删磁盘文件。
+                                self.settings.folders.remove(i);
+                                self.persist();
+                                self.rebuild_lists();
+                                return;
+                            }
                         }
                     });
 
@@ -1179,6 +1244,82 @@ impl FilesApp {
                 }
                 self.rename_index = None;
                 self.rename_text.clear();
+            }
+        }
+
+        // 快速新建文件/文件夹弹窗。
+        if self.pending_open_new_item {
+            self.pending_open_new_item = false;
+            ui.open_dialog("quick-new");
+        }
+        if let (Some(fi), Some(kind)) = (self.new_item_folder, self.new_item_kind) {
+            let mut commit = false;
+            let mut cancel = false;
+            let mut select_stem_resp = None;
+            let mut stem_end = self.new_item_name.len();
+            if self.new_item_select_stem {
+                if let Some(dot) = self.new_item_name.rfind('.') {
+                    if dot > 0 {
+                        stem_end = dot;
+                    }
+                }
+            }
+            ui.dialog("quick-new").title(kind.dialog_title()).children(|ui| {
+                let resp = ui.text_input(&mut self.new_item_name).autofocus().response();
+                if resp.submitted() { commit = true; }
+                if self.new_item_select_stem {
+                    select_stem_resp = Some(resp);
+                }
+                if let Some(err) = &self.new_item_error {
+                    ui.text(err).text_sm().text_color(Color::hex(0xdc2626));
+                }
+                ui.row().gap(8).children(|ui| {
+                    if ui.button("确定").primary().clicked() { commit = true; }
+                    if ui.button("取消").clicked() { cancel = true; }
+                });
+            });
+            if let Some(resp) = select_stem_resp {
+                self.new_item_select_stem = false;
+                ui.select_text(&resp, 0..stem_end);
+            }
+            if cancel {
+                ui.close_dialog("quick-new");
+                self.new_item_folder = None;
+                self.new_item_kind = None;
+                self.new_item_name.clear();
+                self.new_item_error = None;
+            } else if commit {
+                let dir_str = self.settings.folders.get(fi).map(|f| f.current.clone()).unwrap_or_default();
+                let dir = std::path::Path::new(&dir_str);
+                match crate::create::resolve_name(&self.new_item_name, kind) {
+                    Ok(final_name) => match crate::create::create_item(dir, &final_name, kind) {
+                        Ok(()) => {
+                            ui.close_dialog("quick-new");
+                            self.new_item_folder = None;
+                            self.new_item_kind = None;
+                            self.new_item_name.clear();
+                            self.new_item_error = None;
+                            self.refresh_one(fi);
+                            if let (Some(sel), Some(list)) = (self.selections.get_mut(fi), self.lists.get(fi)) {
+                                sel.clear();
+                                if let Some(idx) = list.iter().position(|e| e.name == final_name) {
+                                    sel.insert(idx);
+                                    if let Some(f) = self.focused.get_mut(fi) {
+                                        *f = Some(idx);
+                                    }
+                                }
+                            }
+                            self.active_folder = fi;
+                            self.set_status(format!("已新建：{final_name}"));
+                        }
+                        Err(e) => {
+                            self.new_item_error = Some(e);
+                        }
+                    },
+                    Err(e) => {
+                        self.new_item_error = Some(e.to_string());
+                    }
+                }
             }
         }
 
