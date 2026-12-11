@@ -293,6 +293,9 @@ pub struct FilesApp {
     staging_rect: Option<(f32, f32, f32, f32)>,
     staging_hover: Option<usize>,
     staging_menu_target: Option<cpui::Response>,
+    /// 快捷弹出菜单悬停索引与清空确认弹窗状态
+    quick_hover: Option<usize>,
+    confirm_clear_quick: bool,
     #[cfg(windows)]
     native: Option<Native>,
     #[cfg(not(windows))]
@@ -389,6 +392,8 @@ impl FilesApp {
             staging_rect: None,
             staging_hover: None,
             staging_menu_target: None,
+            quick_hover: None,
+            confirm_clear_quick: false,
             #[cfg(windows)]
             native: None,
             #[cfg(not(windows))]
@@ -1917,6 +1922,184 @@ impl FilesApp {
         }
     }
 
+    /// 暂存区旁的「快捷」与「+」按钮：快速打开常用文件/文件夹，或添加新条目（右键菜单项可移除）。
+    fn quick_access_controls(&mut self, ui: &mut Ui<'_>) {
+        let quick_resp = ui.button("快捷").ghost().small()
+            .tooltip("快速打开常用文件或文件夹（右键条目可移除）").response();
+
+        let (folders, files): (Vec<String>, Vec<String>) = self.settings.quick_items
+            .iter()
+            .cloned()
+            .partition(|p| std::path::Path::new(p).is_dir());
+
+        let mut open_path: Option<String> = None;
+        let mut remove_path: Option<String> = None;
+        let mut ask_clear_quick = false;
+        let mut next_hover: Option<usize> = None;
+        let dark = self.is_dark();
+        let hover_bg = if dark { Color::hex(0x2a2f3a) } else { Color::hex(0xf1f5f9) };
+        let dir_col = if dark { Color::hex(0xfbbf24) } else { Color::hex(0xeab308) };
+        let file_col = if dark { Color::hex(0x9ca3af) } else { Color::hex(0x6b7280) };
+
+        let mut compact_theme = ui.theme();
+        compact_theme.spacing = 2.0;
+        ui.with_theme(compact_theme, |ui| {
+            ui.popover(&quick_resp).align(cpui::Align::Start).children(|ui| {
+                ui.column().gap(1).children(|ui| {
+                    if folders.is_empty() && files.is_empty() {
+                        ui.container(cpui::Style::row().px(4).py(2)).children(|ui| {
+                            ui.text("暂无快捷项，点击 + 添加").text_size(12.0).muted();
+                        });
+                        return;
+                    }
+                    let mut row_idx = 0usize;
+                    let mut render_items = |ui: &mut Ui<'_>, items: &[String], icon: IconName, icon_col: Color| {
+                        for p in items {
+                            let idx = row_idx;
+                            row_idx += 1;
+                            let label = std::path::Path::new(p)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| p.clone());
+                            let hovered = self.quick_hover == Some(idx);
+                            let (_, resp) = ui.container(
+                                    cpui::Style::row()
+                                        .w_fill()
+                                        .px(4)
+                                        .py(2)
+                                        .gap(5)
+                                        .items_center()
+                                        .rounded(4)
+                                        .when(hovered, |s| s.bg(hover_bg)),
+                                )
+                                .children_with_response(|ui| {
+                                    ui.icon(icon).size(13).text_color(icon_col).tooltip(p);
+                                    ui.text(&label).text_size(12.0).tooltip(p);
+                                });
+                            if resp.hovered() {
+                                next_hover = Some(idx);
+                            }
+                            if resp.clicked() {
+                                open_path = Some(p.clone());
+                                ui.close_popover();
+                            } else if resp.secondary_clicked() {
+                                remove_path = Some(p.clone());
+                            }
+                        }
+                    };
+                    render_items(ui, &folders, IconName::FolderOpen, dir_col);
+                    if !folders.is_empty() && !files.is_empty() {
+                        ui.container(cpui::Style::column().w_fill().py(1)).children(|ui| {
+                            ui.separator();
+                        });
+                    }
+                    render_items(ui, &files, IconName::FileText, file_col);
+                    ui.container(cpui::Style::column().w_fill().py(1)).children(|ui| {
+                        ui.separator();
+                    });
+                    let clear_idx = row_idx;
+                    let clear_hovered = self.quick_hover == Some(clear_idx);
+                    let (_, clear_resp) = ui.container(
+                            cpui::Style::row()
+                                .w_fill()
+                                .px(4)
+                                .py(2)
+                                .gap(5)
+                                .items_center()
+                                .rounded(4)
+                                .when(clear_hovered, |s| s.bg(hover_bg)),
+                        )
+                        .children_with_response(|ui| {
+                            ui.icon(IconName::Trash).size(13).text_color(Color::hex(0xef4444));
+                            ui.text("清空快捷").text_size(12.0).text_color(Color::hex(0xef4444));
+                        });
+                    if clear_resp.hovered() {
+                        next_hover = Some(clear_idx);
+                    }
+                    if clear_resp.clicked() {
+                        ask_clear_quick = true;
+                        ui.close_popover();
+                    }
+                });
+            });
+        });
+        self.quick_hover = next_hover;
+
+        if let Some(p) = open_path {
+            if std::path::Path::new(&p).exists() {
+                win::shell_open(&p);
+            } else if self.settings.remove_quick_item(&p) {
+                self.persist();
+                self.set_status("目标不存在，已从快捷列表移除");
+            }
+        }
+        if let Some(p) = remove_path {
+            if self.settings.remove_quick_item(&p) {
+                self.persist();
+                self.set_status("已从快捷列表移除");
+            }
+        }
+        if ask_clear_quick && !self.settings.quick_items.is_empty() {
+            self.confirm_clear_quick = true;
+            ui.open_dialog("clear-quick");
+        }
+        if self.confirm_clear_quick {
+            let mut commit = false;
+            let mut cancel = false;
+            ui.dialog("clear-quick").title("确认清空快捷").children(|ui| {
+                ui.text(format!("确定要清空全部 {} 个快捷项吗？", self.settings.quick_items.len())).muted();
+                ui.row().gap(8).children(|ui| {
+                    if ui.button("清空").danger().clicked() { commit = true; }
+                    if ui.button("取消").clicked() { cancel = true; }
+                });
+            });
+            if commit || cancel {
+                ui.close_dialog("clear-quick");
+                self.confirm_clear_quick = false;
+                if commit {
+                    self.settings.quick_items.clear();
+                    self.persist();
+                    self.set_status("已清空快捷列表");
+                }
+            }
+        }
+
+        let (_, add_resp) = ui.container(
+                cpui::Style::row()
+                    .w(18)
+                    .h(18)
+                    .items_center()
+                    .justify_center()
+                    .rounded(4),
+            )
+            .children_with_response(|ui| {
+                ui.icon(IconName::Plus).size(12).text_color(file_col).tooltip("添加到快捷");
+            });
+        ui.dropdown_menu(&add_resp).align(cpui::Align::Start).children(|ui| {
+            if ui.menu_item("添加文件").icon(IconName::FileText).clicked() {
+                ui.show_file_dialog("add-quick-files", cpui::FileDialog::open_files().title("选择快捷文件"));
+            }
+            if ui.menu_item("添加文件夹").icon(IconName::FolderOpen).clicked() {
+                ui.show_file_dialog("add-quick-folder", cpui::FileDialog::open_folder().title("选择快捷文件夹"));
+            }
+        });
+
+        for id in ["add-quick-files", "add-quick-folder"] {
+            if let Some(paths) = ui.file_dialog_result(id) {
+                if !paths.is_empty() {
+                    let added = self.settings.add_quick_items(paths);
+                    if added > 0 {
+                        self.persist();
+                        self.set_status(format!("已添加 {} 项到快捷", added));
+                    } else {
+                        self.set_status("所选项已在快捷列表中");
+                    }
+                }
+            }
+        }
+    }
+
     /// 底部文件暂存区：独立于上方文件夹，只存路径快链，横向滚动，支持拖入/拖出、多选与右键菜单。
     fn staging_panel(&mut self, ui: &mut Ui<'_>, drag_zones: &mut Vec<(f32, f32, f32, f32)>) {
         let title_px = (self.cfg.font_size.round() - 1.0).clamp(9.0, 22.0);
@@ -1937,6 +2120,7 @@ impl FilesApp {
         let (_, card_resp) = ui.card().p(4).gap(2).children_with_response(|ui| {
             ui.row().w_fill().gap(4).items_center().children(|ui| {
                 ui.text(format!("暂存区 ({})", list.len())).text_sm().muted();
+                self.quick_access_controls(ui);
                 ui.spacer();
                 if !list.is_empty() {
                     if ui.button("全选").ghost().small().clicked() {
@@ -2008,9 +2192,20 @@ impl FilesApp {
                             // 悬停时在项右上角叠加移除按钮（不占布局宽度，不顶开右侧项）。
                             if show_close {
                                 ui.row().w_fill().justify_end().children(|ui| {
-                                    if ui.button("").icon(IconName::Close).icon_only().small()
-                                        .tooltip("移出暂存区").clicked()
-                                    {
+                                    let close_bg = if dark { Color::hex(0x374151) } else { Color::hex(0xe5e7eb) };
+                                    let (_, close_resp) = ui.container(
+                                            cpui::Style::row()
+                                                .w(15)
+                                                .h(15)
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(999)
+                                                .bg(close_bg),
+                                        )
+                                        .children_with_response(|ui| {
+                                            ui.icon(IconName::Close).size(10).text_color(file_col).tooltip("移出暂存区");
+                                        });
+                                    if close_resp.clicked() {
                                         remove_idx = Some(idx);
                                     }
                                 });

@@ -7,7 +7,7 @@ if not defined RUSTUP_HOME set "RUSTUP_HOME=D:\rust\.rustup"
 if not defined CARGO_HOME set "CARGO_HOME=D:\rust\.cargo"
 set "PATH=%CARGO_HOME%\bin;%CARGO_HOME%\..\w64devkit\bin;%PATH%"
 
-set "VER=1.0.0"
+set "VER=1.0.1"
 for /f "tokens=3 delims= " %%v in ('findstr /r /c:"^version = " "%~dp0Cargo.toml"') do (
     set "VER=%%~v"
     goto :got_ver
@@ -17,18 +17,23 @@ for /f "tokens=3 delims= " %%v in ('findstr /r /c:"^version = " "%~dp0Cargo.toml
 set "MODE=%~1"
 if "%MODE%"=="" (
     echo Select build mode ^(version %VER%^):
+    echo   0: Run ^(debug^)
     echo   1: QuickFile
     echo   2: QuickFile+plugins
     echo   9: Both ^(1 + 2^)
-    choice /c 129 /n /m "Enter choice [1/2/9]: "
-    if errorlevel 3 (
+    choice /c 0129 /n /m "Enter choice [0/1/2/9]: "
+    if errorlevel 4 (
         set "MODE=9"
-    ) else if errorlevel 2 (
+    ) else if errorlevel 3 (
         set "MODE=2"
-    ) else (
+    ) else if errorlevel 2 (
         set "MODE=1"
+    ) else (
+        set "MODE=0"
     )
 )
+
+if "%MODE%"=="0" goto :do_run
 
 if not exist "%~dp0dist" mkdir "%~dp0dist"
 
@@ -38,6 +43,15 @@ if "%MODE%"=="9" goto :do_both
 echo [ERROR] Invalid mode: %MODE%
 pause
 exit /b 1
+
+:do_run
+echo [QuickFile] Running debug build...
+if not exist "%~dp0target\debug" mkdir "%~dp0target\debug"
+if exist "%~dp0config\config.toml" copy /y "%~dp0config\config.toml" "%~dp0target\debug\config.toml" >nul
+cargo run
+if errorlevel 1 goto :fail
+if "%~1"=="" pause
+goto :eof
 
 :do_plain
 call :build_plain

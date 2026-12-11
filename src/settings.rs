@@ -43,6 +43,8 @@ pub struct Settings {
     pub theme: String,
     /// 底部文件暂存区（仅存路径快链，不复制文件本身）。
     pub staging: Vec<String>,
+    /// 快捷弹出菜单条目（常用文件/文件夹路径）。
+    pub quick_items: Vec<String>,
 }
 
 impl Settings {
@@ -71,7 +73,9 @@ impl Settings {
         if !matches!(s.view_mode.as_str(), "list" | "icons") {
             s.view_mode = "list".into();
         }
-        if s.prune_staging() {
+        let staging_pruned = s.prune_staging();
+        let quick_pruned = s.prune_quick_items();
+        if staging_pruned || quick_pruned {
             s.save();
         }
         s
@@ -116,16 +120,7 @@ impl Settings {
     }
 
     pub fn add_staging(&mut self, paths: &[PathBuf]) -> usize {
-        let mut added = 0;
-        for p in paths {
-            if !p.exists() { continue; }
-            let raw = p.to_string_lossy().replace('\\', "/");
-            if !self.staging.iter().any(|x| eq_path(x, &raw)) {
-                self.staging.push(raw);
-                added += 1;
-            }
-        }
-        added
+        add_unique_paths(&mut self.staging, paths)
     }
 
     pub fn remove_staging_indices(&mut self, indices: &BTreeSet<usize>) {
@@ -141,13 +136,42 @@ impl Settings {
         self.staging.retain(|p| Path::new(p).exists());
         self.staging.len() != before
     }
+
+    pub fn add_quick_items(&mut self, paths: &[PathBuf]) -> usize {
+        add_unique_paths(&mut self.quick_items, paths)
+    }
+
+    pub fn remove_quick_item(&mut self, path: &str) -> bool {
+        let before = self.quick_items.len();
+        self.quick_items.retain(|p| !eq_path(p, path));
+        self.quick_items.len() != before
+    }
+
+    pub fn prune_quick_items(&mut self) -> bool {
+        let before = self.quick_items.len();
+        self.quick_items.retain(|p| Path::new(p).exists());
+        self.quick_items.len() != before
+    }
 }
 
 pub fn eq_path(a: &str, b: &str) -> bool {
     fn norm(s: &str) -> String {
-        s.trim().trim_end_matches('/').trim().to_ascii_lowercase().replace('\\', "/")
+        s.trim().replace('\\', "/").trim_end_matches('/').trim().to_ascii_lowercase()
     }
     norm(a) == norm(b)
+}
+
+fn add_unique_paths(target: &mut Vec<String>, paths: &[PathBuf]) -> usize {
+    let mut added = 0;
+    for p in paths {
+        if !p.exists() { continue; }
+        let raw = p.to_string_lossy().replace('\\', "/");
+        if !target.iter().any(|x| eq_path(x, &raw)) {
+            target.push(raw);
+            added += 1;
+        }
+    }
+    added
 }
 
 /// 系统桌面目录。中文系统叫「桌面」、OneDrive 重定向后位置也不同，必须用 Shell API 取真实路径。
@@ -226,5 +250,16 @@ mod tests {
         assert_eq!(s.folders[1].order, 1);
         assert!(!s.move_folder(0, true));
         assert!(!s.move_folder(1, false));
+    }
+
+    #[test]
+    fn quick_items_dedup_and_remove() {
+        let mut s = Settings::default();
+        let dir = std::env::temp_dir();
+        assert_eq!(s.add_quick_items(&[dir.clone(), dir.clone()]), 1);
+        assert_eq!(s.quick_items.len(), 1);
+        let raw = s.quick_items[0].clone();
+        assert!(s.remove_quick_item(&raw.replace('/', "\\").to_ascii_uppercase()));
+        assert!(s.quick_items.is_empty());
     }
 }
