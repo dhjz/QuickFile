@@ -57,11 +57,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HWND_BOTTOM, HWND_MESSAGE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
     HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, LoadImageW, MF_GRAYED, MF_SEPARATOR, MF_STRING,
     PostMessageW, RegisterClassW, ShowWindow, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW,
-    SetWindowPos, TrackPopupMenu, TPM_RETURNCMD, TPM_RIGHTBUTTON, GWLP_WNDPROC,
+    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW,
+    SetWindowPos, TrackPopupMenu, TPM_RETURNCMD, TPM_RIGHTBUTTON, GWLP_WNDPROC, WINDOWPOS,
     IMAGE_ICON, LR_DEFAULTCOLOR, LWA_ALPHA, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
-    WM_RBUTTONUP, WM_USER, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
+    WM_RBUTTONUP, WM_USER, WM_WINDOWPOSCHANGING, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
 };
 
 use crate::config::Config;
@@ -1423,6 +1424,12 @@ pub fn install_resize_subclass(hwnd: HWND, resize_edges: bool) {
 }
 
 static RESIZE_EDGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static SUPPRESS_NEXT_ACTIVATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 标记下一次显示窗口时附带 SWP_NOACTIVATE，避免从其他应用热键唤起时抢走输入焦点。
+pub fn suppress_next_activate() {
+    SUPPRESS_NEXT_ACTIVATE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
 static OLD_PROC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const EDGE: i32 = 6;
@@ -1452,6 +1459,14 @@ unsafe extern "system" fn resize_subclass(hwnd: HWND, msg: u32, wparam: WPARAM, 
                 if want != ex {
                     SetWindowLongPtrW(hwnd, -20, want);
                 }
+            }
+        }
+        WM_WINDOWPOSCHANGING if lparam != 0 => {
+            let wp = unsafe { &mut *(lparam as *mut WINDOWPOS) };
+            if (wp.flags & SWP_SHOWWINDOW) != 0
+                && SUPPRESS_NEXT_ACTIVATE.swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                wp.flags |= SWP_NOACTIVATE;
             }
         }
         WM_NCHITTEST if RESIZE_EDGES.load(std::sync::atomic::Ordering::Relaxed) => {

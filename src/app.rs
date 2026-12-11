@@ -2422,8 +2422,8 @@ impl App for FilesApp {
                             self.settings.window_visible = false;
                             self.persist();
                         } else {
+                            win::suppress_next_activate();
                             app.show_window(main_window());
-                            app.focus_window(main_window());
                             self.settings.window_visible = true;
                             just_shown = true;
                             self.persist();
