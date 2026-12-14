@@ -2166,12 +2166,36 @@ pub fn cursor_and_work_area(at_cursor: Option<(i32, i32)>) -> (f32, f32, f32, f3
     )
 }
 
-/// 为独立快捷窗口去掉任务栏图标并强制置顶。
-pub fn apply_quick_window_style(title: &str) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, HWND_TOPMOST, IsWindowVisible};
-    const WS_EX_APPWINDOW_ISIZE: isize = 0x0004_0000;
-    const WS_EX_TOOLWINDOW_ISIZE: isize = 0x0000_0080;
+fn dwm_disable_transitions(hwnd: HWND) {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    type DwmSetWindowAttributeFn = unsafe extern "system" fn(
+        HWND,
+        u32,
+        *const std::ffi::c_void,
+        u32,
+    ) -> i32;
+    const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
 
+    unsafe {
+        let dll = wide("dwmapi.dll");
+        let module = LoadLibraryW(dll.as_ptr());
+        if module.is_null() {
+            return;
+        }
+        if let Some(proc_addr) = GetProcAddress(module, b"DwmSetWindowAttribute\0".as_ptr()) {
+            let func: DwmSetWindowAttributeFn = std::mem::transmute(proc_addr);
+            let disable: i32 = 1;
+            let _ = func(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &disable as *const i32 as *const std::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+}
+
+fn find_exact_window_by_title(title: &str) -> HWND {
     struct Ctx {
         pid: u32,
         target: String,
@@ -2182,7 +2206,6 @@ pub fn apply_quick_window_style(title: &str) -> bool {
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
         if pid != ctx.pid { return 1; }
-        if unsafe { IsWindowVisible(hwnd) } == 0 { return 1; }
         let text = window_text_of(hwnd);
         if text == ctx.target {
             ctx.found = hwnd;
@@ -2196,10 +2219,20 @@ pub fn apply_quick_window_style(title: &str) -> bool {
         found: std::ptr::null_mut(),
     };
     unsafe { EnumWindows(Some(cb), &mut ctx as *mut _ as isize) };
-    let hwnd = ctx.found;
+    ctx.found
+}
+
+/// 为独立快捷窗口去掉任务栏图标、禁用 DWM 开关动画并强制置顶。
+pub fn apply_quick_window_style(title: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, HWND_TOPMOST};
+    const WS_EX_APPWINDOW_ISIZE: isize = 0x0004_0000;
+    const WS_EX_TOOLWINDOW_ISIZE: isize = 0x0000_0080;
+
+    let hwnd = find_exact_window_by_title(title);
     if hwnd.is_null() {
         return false;
     }
+    dwm_disable_transitions(hwnd);
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let new_ex = (ex | WS_EX_TOOLWINDOW_ISIZE) & !WS_EX_APPWINDOW_ISIZE;
@@ -2215,6 +2248,29 @@ pub fn apply_quick_window_style(title: &str) -> bool {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE,
         );
+    }
+    true
+}
+
+/// 复用已创建的快捷窗口：调整位置/大小并无动画置顶显示。
+pub fn show_quick_window(title: &str, x: f32, y: f32, width: f32, height: f32) -> bool {
+    use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows_sys::Win32::UI::WindowsAndMessaging::HWND_TOPMOST;
+    const SW_SHOW: i32 = 5;
+
+    let hwnd = find_exact_window_by_title(title);
+    if hwnd.is_null() {
+        return false;
+    }
+    let scale = unsafe { (GetDpiForSystem() as f32 / 96.0).max(1.0) };
+    let px = (x * scale).round() as i32;
+    let py = (y * scale).round() as i32;
+    let pw = (width * scale).round() as i32;
+    let ph = (height * scale).round() as i32;
+    unsafe {
+        SetWindowPos(hwnd, HWND_TOPMOST, px, py, pw, ph, SWP_NOACTIVATE);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
     }
     true
 }

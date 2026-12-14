@@ -2546,8 +2546,8 @@ impl FilesApp {
     }
 
     fn toggle_quick_window(&mut self, app: &mut AppControl, at_cursor: Option<(i32, i32)>) {
-        if app.windows().contains(&quick_window()) {
-            app.close_window(quick_window());
+        if self.quick_win_open {
+            app.hide_window(quick_window());
             self.quick_win_open = false;
             return;
         }
@@ -2577,41 +2577,51 @@ impl FilesApp {
         x = x.clamp(wl + 4.0, (wr - width - 4.0).max(wl + 4.0));
         y = y.clamp(wt + 4.0, (wb - height - 4.0).max(wt + 4.0));
 
-        let dark = self.is_dark();
-        let options = Options::new(QUICK_TITLE)
-            .size(width, height)
-            .position(x, y)
-            .decorations(false)
-            .resizable(false)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .appearance(if dark { Appearance::Dark } else { Appearance::Light })
-            .icon(icon())
-            .app_id("QuickFile")
-            .theme(base_theme(self.cfg.font_size_px(), dark))
-            .text_scale(TextScale::Fixed(1.0));
-        app.open_window(quick_window(), options);
-        app.focus_window(quick_window());
+        if app.windows().contains(&quick_window()) {
+            #[cfg(windows)]
+            let _ = win::show_quick_window(QUICK_TITLE, x, y, width, height);
+            app.show_window(quick_window());
+            app.focus_window(quick_window());
+        } else {
+            let dark = self.is_dark();
+            let options = Options::new(QUICK_TITLE)
+                .size(width, height)
+                .position(x, y)
+                .decorations(false)
+                .resizable(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .appearance(if dark { Appearance::Dark } else { Appearance::Light })
+                .icon(icon())
+                .app_id("QuickFile")
+                .theme(base_theme(self.cfg.font_size_px(), dark))
+                .text_scale(TextScale::Fixed(1.0));
+            app.open_window(quick_window(), options);
+            app.focus_window(quick_window());
+            self.quick_win_styled = false;
+        }
         self.quick_win_open = true;
         self.quick_win_opened_at = Instant::now();
         self.quick_win_was_focused = false;
         self.quick_win_hover = None;
-        self.quick_win_styled = false;
     }
 
     fn quick_window_ui(&mut self, ui: &mut Ui<'_>) {
+        if !self.quick_win_open {
+            return;
+        }
         if ui.window_focused() {
             self.quick_win_was_focused = true;
         } else if self.quick_win_was_focused
             || self.quick_win_opened_at.elapsed() > Duration::from_millis(250)
         {
-            ui.close_window();
+            ui.hide_window();
             self.quick_win_open = false;
             return;
         }
 
         if ui.shortcut_pressed(Shortcut::new(Key::Escape)) {
-            ui.close_window();
+            ui.hide_window();
             self.quick_win_open = false;
             return;
         }
@@ -2695,7 +2705,7 @@ impl FilesApp {
                 self.persist();
                 self.set_status("目标不存在，已从快捷列表移除");
             }
-            ui.close_window();
+            ui.hide_window();
             self.quick_win_open = false;
         }
     }
