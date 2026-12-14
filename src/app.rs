@@ -7,18 +7,21 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use cpui::{
-    Align, App, AppControl, Appearance, Color, IconName, Options, Shortcut, Sizing, TextScale, Theme, Ui, Window, Waker,
+    Align, App, AppControl, Appearance, Color, IconName, Key, Options, Shortcut, Sizing, TextScale, Theme, Ui, Window, Waker,
 };
 
 use crate::fs::{Entry, SortKey, SortOrder, SortRule, dir_size, fmt_mtime, format_size, icon_of, read_dir, sort_entries};
 use crate::log;
-use crate::settings::{Settings, folder_available};
+use crate::settings::{Settings, folder_available, format_hex_color, parse_hex_color};
 #[cfg(windows)]
 use crate::win::{self, Native, NativeEvent};
-use crate::hotkey::hint;
+use crate::hotkey::{hint, parse_hotkey};
 
 static MAIN: OnceLock<Window> = OnceLock::new();
 fn main_window() -> Window { *MAIN.get_or_init(|| Window::MAIN) }
+static QUICK: OnceLock<Window> = OnceLock::new();
+fn quick_window() -> Window { *QUICK.get_or_init(|| Window::named("quick")) }
+const QUICK_TITLE: &str = "QuickFileQuick";
 
 /// 判断 `dest_parent` 是否就是 `src` 本身或其子目录（防止把文件夹拖进自身造成无限递归）。
 fn is_same_or_subpath(src: &std::path::Path, dest_parent: &std::path::Path) -> bool {
@@ -140,6 +143,7 @@ fn icon() -> cpui::Bitmap {
 pub(crate) enum TrayClick {
     Double,
     Toggle,
+    ToggleBall,
     Settings,
     Refresh,
     Plugin(usize),
@@ -296,6 +300,13 @@ pub struct FilesApp {
     /// 快捷弹出菜单悬停索引与清空确认弹窗状态
     quick_hover: Option<usize>,
     confirm_clear_quick: bool,
+    /// 独立快捷窗口状态
+    quick_win_open: bool,
+    quick_win_opened_at: Instant,
+    quick_win_was_focused: bool,
+    quick_win_hover: Option<usize>,
+    quick_win_styled: bool,
+    ball_synced: bool,
     #[cfg(windows)]
     native: Option<Native>,
     #[cfg(not(windows))]
@@ -394,6 +405,12 @@ impl FilesApp {
             staging_menu_target: None,
             quick_hover: None,
             confirm_clear_quick: false,
+            quick_win_open: false,
+            quick_win_opened_at: Instant::now(),
+            quick_win_was_focused: false,
+            quick_win_hover: None,
+            quick_win_styled: false,
+            ball_synced: false,
             #[cfg(windows)]
             native: None,
             #[cfg(not(windows))]
@@ -2432,8 +2449,69 @@ impl FilesApp {
                         });
                     }
                 });
+                ui.field("悬浮球").children(|ui| {
+                    if ui.checkbox(&mut self.settings.ball_enabled, "开启悬浮圆形按钮").changed() {
+                        self.persist();
+                        self.sync_ball();
+                    }
+                });
+                ui.field("球体直径").children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        if ui.slider(&mut self.settings.ball_diameter, 14.0..=120.0).step(1.0).w(120).changed() {
+                            self.persist();
+                            self.sync_ball();
+                        }
+                        ui.text(format!("{}px", self.settings.ball_diameter.round() as u32)).muted();
+                    });
+                });
+                ui.field("球体颜色").children(|ui| {
+                    let (r, g, b) = parse_hex_color(&self.settings.ball_color).unwrap_or((0x3b, 0x82, 0xf6));
+                    let mut col = Color::hex(((r as u32) << 16) | ((g as u32) << 8) | (b as u32));
+                    let presets = [
+                        Color::hex(0x3b82f6),
+                        Color::hex(0x10b981),
+                        Color::hex(0xf59e0b),
+                        Color::hex(0xef4444),
+                        Color::hex(0x8b5cf6),
+                        Color::hex(0xec4899),
+                        Color::hex(0x64748b),
+                        Color::hex(0x111827),
+                    ];
+                    if ui.color_picker(&mut col).presets(&presets).changed() {
+                        let nr = (col.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        let ng = (col.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        let nb = (col.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        self.settings.ball_color = format_hex_color(nr, ng, nb);
+                        self.persist();
+                        self.sync_ball();
+                    }
+                });
+                ui.field("球体透明度").children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        if ui.slider(&mut self.settings.ball_opacity, 0.1..=1.0).step(0.01).w(120).changed() {
+                            self.persist();
+                            self.sync_ball();
+                        }
+                        ui.text(format!("{:.0}%", self.settings.ball_opacity * 100.0)).muted();
+                    });
+                });
+                ui.field("快捷窗热键").children(|ui| {
+                    if ui.text_input(&mut self.settings.quick_window_hotkey).w(120).changed() {
+                        if parse_hotkey(&self.settings.quick_window_hotkey).is_some() {
+                            self.persist();
+                            #[cfg(windows)]
+                            if let Some(native) = &self.native {
+                                native.update_quick_hotkey(&self.settings.quick_window_hotkey);
+                            }
+                        }
+                    }
+                });
             });
-            ui.text(format!("当前快捷键：{}", hint(&self.cfg.hotkey_toggle))).muted();
+            ui.text(format!(
+                "当前快捷键：{}（主窗口） / {}（快捷窗口）",
+                hint(&self.cfg.hotkey_toggle),
+                hint(&self.settings.quick_window_hotkey)
+            )).muted();
             ui.text("配置：config.toml；运行数据：data\\config.json").muted();
         });
         if cfg_changed {
@@ -2446,12 +2524,192 @@ impl FilesApp {
         }
     }
 
+    fn sync_ball(&mut self) {
+        #[cfg(windows)]
+        {
+            let col = parse_hex_color(&self.settings.ball_color).unwrap_or((0x3b, 0x82, 0xf6));
+            let pos = win::sync_floating_ball(
+                self.settings.ball_enabled,
+                self.settings.ball_diameter,
+                col,
+                self.settings.ball_opacity,
+                self.settings.ball_pos,
+            );
+            if self.settings.ball_enabled && self.settings.ball_pos.is_none() {
+                if let Some(p) = pos {
+                    self.settings.ball_pos = Some(p);
+                    self.persist();
+                }
+            }
+            self.ball_synced = true;
+        }
+    }
+
+    fn toggle_quick_window(&mut self, app: &mut AppControl, at_cursor: Option<(i32, i32)>) {
+        if app.windows().contains(&quick_window()) {
+            app.close_window(quick_window());
+            self.quick_win_open = false;
+            return;
+        }
+        #[cfg(windows)]
+        let (cx, cy, wl, wt, wr, wb) = win::cursor_and_work_area(at_cursor);
+        #[cfg(not(windows))]
+        let (cx, cy, wl, wt, wr, wb) = (200.0_f32, 200.0_f32, 0.0_f32, 0.0_f32, 1920.0_f32, 1080.0_f32);
+
+        let width = 240.0_f32;
+        let max_h = ((wb - wt) * 0.8).max(80.0);
+        let count = self.settings.quick_items.len();
+        let raw_h = if count == 0 {
+            48.0
+        } else {
+            (count as f32 * 28.0 + 12.0).max(44.0)
+        };
+        let height = raw_h.min(max_h);
+
+        let mut x = cx + 8.0;
+        let mut y = cy + 8.0;
+        if x + width > wr - 4.0 {
+            x = (cx - width - 8.0).max(wl + 4.0);
+        }
+        if y + height > wb - 4.0 {
+            y = (cy - height - 8.0).max(wt + 4.0);
+        }
+        x = x.clamp(wl + 4.0, (wr - width - 4.0).max(wl + 4.0));
+        y = y.clamp(wt + 4.0, (wb - height - 4.0).max(wt + 4.0));
+
+        let dark = self.is_dark();
+        let options = Options::new(QUICK_TITLE)
+            .size(width, height)
+            .position(x, y)
+            .decorations(false)
+            .resizable(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .appearance(if dark { Appearance::Dark } else { Appearance::Light })
+            .icon(icon())
+            .app_id("QuickFile")
+            .theme(base_theme(self.cfg.font_size_px(), dark))
+            .text_scale(TextScale::Fixed(1.0));
+        app.open_window(quick_window(), options);
+        app.focus_window(quick_window());
+        self.quick_win_open = true;
+        self.quick_win_opened_at = Instant::now();
+        self.quick_win_was_focused = false;
+        self.quick_win_hover = None;
+        self.quick_win_styled = false;
+    }
+
+    fn quick_window_ui(&mut self, ui: &mut Ui<'_>) {
+        if ui.window_focused() {
+            self.quick_win_was_focused = true;
+        } else if self.quick_win_was_focused
+            || self.quick_win_opened_at.elapsed() > Duration::from_millis(250)
+        {
+            ui.close_window();
+            self.quick_win_open = false;
+            return;
+        }
+
+        if ui.shortcut_pressed(Shortcut::new(Key::Escape)) {
+            ui.close_window();
+            self.quick_win_open = false;
+            return;
+        }
+
+        let dark = self.is_dark();
+        let bg = if dark { Color::hex(0x1e222a) } else { Color::hex(0xffffff) };
+        let border = if dark { Color::hex(0x333945) } else { Color::hex(0xe2e8f0) };
+        let hover_bg = if dark { Color::hex(0x2a2f3a) } else { Color::hex(0xf1f5f9) };
+        let dir_col = if dark { Color::hex(0xfbbf24) } else { Color::hex(0xeab308) };
+        let file_col = if dark { Color::hex(0x9ca3af) } else { Color::hex(0x6b7280) };
+
+        let (folders, files): (Vec<String>, Vec<String>) = self.settings.quick_items
+            .iter()
+            .cloned()
+            .partition(|p| std::path::Path::new(p).is_dir());
+
+        let mut open_path: Option<String> = None;
+        let mut next_hover: Option<usize> = None;
+
+        ui.container(
+            cpui::Style::column()
+                .w_fill()
+                .h_fill()
+                .bg(bg)
+                .border(1.0, border)
+                .p(6),
+        )
+        .children(|ui| {
+            ui.scroll().fill().gap(1.0).children(|ui| {
+                if folders.is_empty() && files.is_empty() {
+                    ui.container(cpui::Style::row().w_fill().px(6).py(8).items_center()).children(|ui| {
+                        ui.text("暂无快捷项，请在主窗口添加").text_size(12.0).muted();
+                    });
+                    return;
+                }
+                let mut row_idx = 0usize;
+                let mut render_items = |ui: &mut Ui<'_>, items: &[String], icon_name: IconName, icon_col: Color| {
+                    for p in items {
+                        let idx = row_idx;
+                        row_idx += 1;
+                        let label = std::path::Path::new(p)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| p.clone());
+                        let hovered = self.quick_win_hover == Some(idx);
+                        let (_, resp) = ui.container(
+                            cpui::Style::row()
+                                .w_fill()
+                                .px(6)
+                                .py(5)
+                                .gap(6)
+                                .items_center()
+                                .rounded(4)
+                                .when(hovered, |s| s.bg(hover_bg)),
+                        )
+                        .children_with_response(|ui| {
+                            ui.icon(icon_name).size(14).text_color(icon_col);
+                            ui.text(&label).text_size(12.5);
+                        });
+                        ui.tooltip(&resp, p);
+                        if resp.hovered() {
+                            next_hover = Some(idx);
+                        }
+                        if resp.clicked() {
+                            open_path = Some(p.clone());
+                        }
+                    }
+                };
+                render_items(ui, &folders, IconName::FolderOpen, dir_col);
+                render_items(ui, &files, IconName::FileText, file_col);
+            });
+        });
+        self.quick_win_hover = next_hover;
+
+        if let Some(p) = open_path {
+            if std::path::Path::new(&p).exists() {
+                #[cfg(windows)]
+                win::shell_open(&p);
+            } else if self.settings.remove_quick_item(&p) {
+                self.persist();
+                self.set_status("目标不存在，已从快捷列表移除");
+            }
+            ui.close_window();
+            self.quick_win_open = false;
+        }
+    }
+
 
 
 }
 
 impl App for FilesApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        if ui.window() == quick_window() {
+            self.quick_window_ui(ui);
+            return;
+        }
         // 位置记忆：每帧记，关闭时 persist() 落盘。
         if let Some(pos) = ui.window_position() {
             self.settings.window_pos = Some(pos);
@@ -2554,8 +2812,8 @@ impl App for FilesApp {
             win::set_drag_files(drag_paths);
         }
 
-        // 定时兜底刷新（1s），与 FS 监听一起工作。
-        if self.cfg.auto_refresh && self.last_refresh.elapsed() >= Duration::from_secs(1) {
+        // 定时兜底刷新（3s），与 FS 监听一起工作。
+        if self.cfg.auto_refresh && self.last_refresh.elapsed() >= Duration::from_secs(3) {
             for i in 0..self.lists.len() { self.refresh_one(i); }
             self.rebuild_staging();
         }
@@ -2609,7 +2867,7 @@ impl App for FilesApp {
             }
             for ev in events {
                 match ev {
-                    NativeEvent::Toggle => {
+                    NativeEvent::Toggle | NativeEvent::BallLeftClick => {
                         let vis = self.settings.window_visible;
                         log::info(format!("触发切换窗口：当前可见={vis}"));
                         if vis {
@@ -2619,10 +2877,21 @@ impl App for FilesApp {
                         } else {
                             win::suppress_next_activate();
                             app.show_window(main_window());
+                            app.focus_window(main_window());
                             self.settings.window_visible = true;
                             just_shown = true;
                             self.persist();
                         }
+                    }
+                    NativeEvent::ToggleQuickWindow => {
+                        self.toggle_quick_window(app, None);
+                    }
+                    NativeEvent::BallRightClick(cx, cy) => {
+                        self.toggle_quick_window(app, Some((cx, cy)));
+                    }
+                    NativeEvent::BallMoved(x, y) => {
+                        self.settings.ball_pos = Some((x, y));
+                        self.persist();
                     }
                     NativeEvent::Relaunch => {
                         // 恢复到上次显示状态：隐藏则显示，已显示则前移；relaunch=show 时强制显示。
@@ -2656,6 +2925,11 @@ impl App for FilesApp {
                                 just_shown = true;
                                 self.persist();
                             }
+                        }
+                        TrayClick::ToggleBall => {
+                            self.settings.ball_enabled = !self.settings.ball_enabled;
+                            self.persist();
+                            self.sync_ball();
                         }
                         TrayClick::Settings => {
                             self.show_settings = true;
@@ -2703,7 +2977,23 @@ impl App for FilesApp {
         // 原生层：托盘 + 全局热键在第一次 update 里装好（waker 就绪后）。
         #[cfg(windows)]
         if self.native.is_none() {
-            self.native = Native::setup(&self.cfg);
+            self.native = Native::setup(&self.cfg, &self.settings.quick_window_hotkey);
+        }
+        #[cfg(windows)]
+        if !self.ball_synced && self.native.is_some() {
+            self.sync_ball();
+        }
+        #[cfg(windows)]
+        if self.quick_win_open {
+            if !app.windows().contains(&quick_window()) {
+                self.quick_win_open = false;
+            } else if !self.quick_win_styled {
+                if win::apply_quick_window_style(QUICK_TITLE) {
+                    self.quick_win_styled = true;
+                } else {
+                    app.waker().wake();
+                }
+            }
         }
 
         // 窗口打开后应用层级/透明度/边缘缩放 + 文件拖出子类。CPUI 的窗口句柄要等
@@ -2750,7 +3040,11 @@ impl App for FilesApp {
         }
     }
 
-    fn close_requested(&mut self, _window: Window) -> bool {
+    fn close_requested(&mut self, window: Window) -> bool {
+        if window == quick_window() {
+            self.quick_win_open = false;
+            return true;
+        }
         self.settings.window_visible = false;
         self.persist();
         true

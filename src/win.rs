@@ -6,6 +6,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{
@@ -78,10 +79,14 @@ use crate::app::TrayClick;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeEvent {
-    Toggle,          // 全局热键
-    Relaunch,        // 再次双击 exe
+    Toggle,            // 全局热键
+    ToggleQuickWindow, // 快捷窗口全局热键
+    Relaunch,          // 再次双击 exe
     Tray(TrayClick),
-    DirChanged,      // FS 监听命中
+    DirChanged,        // FS 监听命中
+    BallLeftClick,
+    BallRightClick(i32, i32),
+    BallMoved(i32, i32),
 }
 
 pub struct Native {
@@ -122,6 +127,8 @@ fn wake_app() { if let Some(w) = WAKE.get() { w(); } }
 
 const WM_TRAY: u32 = WM_USER + 1;
 const HOTKEY_ID: i32 = 1;
+const HOTKEY_QUICK_ID: i32 = 2;
+static BALL_ENABLED: AtomicBool = AtomicBool::new(true);
 const CLASS: &[u16] = &[
     'F' as u16, 'i' as u16, 'l' as u16, 'e' as u16, 's' as u16, 'C' as u16, 'p' as u16,
     'u' as u16, 'i' as u16, 'N' as u16, 'a' as u16, 't' as u16, 'i' as u16, 'v' as u16, 'e' as u16, 0,
@@ -183,6 +190,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             wake_app();
         }
+        WM_HOTKEY if wparam as i32 == HOTKEY_QUICK_ID => {
+            if let Some(tx) = EVENT_TX.get() {
+                let _ = tx.send(NativeEvent::ToggleQuickWindow);
+            }
+            wake_app();
+        }
         WM_TRAY => match lparam as u32 {
             WM_LBUTTONDBLCLK => {
                 if let Some(tx) = TRAY_TX.get() {
@@ -199,6 +212,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 unsafe fn show_tray_menu(hwnd: HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MF_CHECKED, MF_UNCHECKED};
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() { return; }
     let items: &[(u32, &str)] = &[
@@ -209,6 +223,10 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         text.push(0);
         unsafe { AppendMenuW(menu, MF_STRING, *id as usize, text.as_ptr()); }
     }
+    let ball_flag = if BALL_ENABLED.load(Ordering::Relaxed) { MF_CHECKED } else { MF_UNCHECKED };
+    let mut ball_text: Vec<u16> = "显示悬浮球".encode_utf16().collect();
+    ball_text.push(0);
+    unsafe { AppendMenuW(menu, MF_STRING | ball_flag, 5, ball_text.as_ptr()); }
     if let Some(plugins) = PLUGIN_MENU_LABELS.get() {
         if !plugins.is_empty() {
             unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()); }
@@ -240,6 +258,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         2 => Some(TrayClick::Settings),
         3 => Some(TrayClick::Refresh),
         4 => Some(TrayClick::Quit),
+        5 => Some(TrayClick::ToggleBall),
         n if n >= 100 => Some(TrayClick::Plugin((n - 100) as usize)),
         _ => None,
     };
@@ -253,6 +272,8 @@ impl Drop for Native {
     fn drop(&mut self) {
         unsafe {
             UnregisterHotKey(self.tray_hwnd, HOTKEY_ID);
+            UnregisterHotKey(self.tray_hwnd, HOTKEY_QUICK_ID);
+            destroy_floating_ball();
             let mut data: NOTIFYICONDATAW = std::mem::zeroed();
             data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
             data.hWnd = self.tray_hwnd;
@@ -264,7 +285,7 @@ impl Drop for Native {
 }
 
 impl Native {
-    pub fn setup(cfg: &Config) -> Option<Self> {
+    pub fn setup(cfg: &Config, quick_hotkey: &str) -> Option<Self> {
         let (tx, events) = channel();
         if EVENT_TX.set(tx.clone()).is_err() || TRAY_TX.set(tx).is_err() {
             log::warn("事件通道已初始化过");
@@ -284,17 +305,23 @@ impl Native {
                 HWND_MESSAGE, std::ptr::null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null());
             if hwnd.is_null() { log::error("消息窗口创建失败"); return None; }
             install_tray(hwnd);
-            // 注册配置里写的全局组合键（如 alt+q）。
-            register_config_hotkey(hwnd, &cfg.hotkey_toggle);
+            // 注册配置里写的全局组合键（如 alt+q）和快捷窗口热键（默认 alt+1）。
+            register_hotkey_id(hwnd, HOTKEY_ID, &cfg.hotkey_toggle);
+            register_hotkey_id(hwnd, HOTKEY_QUICK_ID, quick_hotkey);
             watch_show_event();
             log::info("原生层就绪：托盘 + 全局热键 + 目录监听");
             Some(Self { events, tray_hwnd: hwnd })
         }
     }
+
+    pub fn update_quick_hotkey(&self, spec: &str) {
+        unsafe { UnregisterHotKey(self.tray_hwnd, HOTKEY_QUICK_ID); }
+        register_hotkey_id(self.tray_hwnd, HOTKEY_QUICK_ID, spec);
+    }
 }
 
-/// 把 config.hotkey_toggle 解析成 RegisterHotKey 的修饰键 + VK 并注册到消息窗口。
-fn register_config_hotkey(hwnd: HWND, spec: &str) {
+/// 把热键字符串解析成 RegisterHotKey 的修饰键 + VK 并注册到消息窗口。
+fn register_hotkey_id(hwnd: HWND, id: i32, spec: &str) {
     use crate::hotkey::parse_hotkey;
     let Some(hk) = parse_hotkey(spec) else { return };
     let Some(vk) = hk.vk() else { return };
@@ -303,7 +330,7 @@ fn register_config_hotkey(hwnd: HWND, spec: &str) {
     if hk.ctrl { mods |= MOD_CONTROL; }
     if hk.shift { mods |= MOD_SHIFT; }
     if hk.win { mods |= MOD_WIN; }
-    let ok = unsafe { RegisterHotKey(hwnd, HOTKEY_ID, mods, vk as u32) };
+    let ok = unsafe { RegisterHotKey(hwnd, id, mods, vk as u32) };
     log::info(format!("全局热键 {}：{}", spec, if ok != 0 { "已注册" } else { "注册失败（可能被占用）" }));
 }
 
@@ -1739,6 +1766,457 @@ pub fn set_auto_start(enabled: bool) -> bool {
             status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND
         }
     }
+}
+
+static BALL_HWND: AtomicUsize = AtomicUsize::new(0);
+static BALL_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Default)]
+struct BallDragState {
+    dragging: bool,
+    start_cursor: (i32, i32),
+    start_win: (i32, i32),
+    size: i32,
+}
+
+static BALL_STATE: Mutex<BallDragState> = Mutex::new(BallDragState {
+    dragging: false,
+    start_cursor: (0, 0),
+    start_win: (0, 0),
+    size: 44,
+});
+
+const BALL_TIMER_ID: usize = 1;
+const BALL_CLASS: &[u16] = &[
+    'Q' as u16, 'u' as u16, 'i' as u16, 'c' as u16, 'k' as u16, 'F' as u16, 'i' as u16, 'l' as u16,
+    'e' as u16, 'B' as u16, 'a' as u16, 'l' as u16, 'l' as u16, 0,
+];
+
+fn virtual_screen_bounds() -> (i32, i32, i32, i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        (vx, vy, vx + vw, vy + vh)
+    }
+}
+
+fn clamp_ball_pos(x: i32, y: i32, size: i32) -> (i32, i32) {
+    let (left, top, right, bottom) = virtual_screen_bounds();
+    let max_x = (right - size).max(left);
+    let max_y = (bottom - size).max(top);
+    (x.clamp(left, max_x), y.clamp(top, max_y))
+}
+
+fn default_ball_pos(size: i32) -> (i32, i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETWORKAREA, SystemParametersInfoW};
+    let mut work = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+    unsafe {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as *mut _, 0);
+    }
+    let margin = 24;
+    clamp_ball_pos(work.right - size - margin, work.bottom - size - margin, size)
+}
+
+unsafe extern "system" fn ball_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, SetCapture};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HTCLIENT, HWND_TOPMOST, IsWindowVisible, MA_NOACTIVATE, WM_MOUSEACTIVATE, WM_TIMER,
+    };
+    const WM_CAPTURECHANGED: u32 = 0x0215;
+
+    match msg {
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+        WM_NCHITTEST => return HTCLIENT as LRESULT,
+        WM_WINDOWPOSCHANGING => {
+            let wp = unsafe { &mut *(lparam as *mut WINDOWPOS) };
+            if (wp.flags & SWP_NOZORDER) == 0 {
+                wp.hwndInsertAfter = HWND_TOPMOST;
+            }
+        }
+        WM_TIMER if wparam == BALL_TIMER_ID => unsafe {
+            if IsWindowVisible(hwnd) != 0 {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        },
+        WM_LBUTTONDOWN => unsafe {
+            SetCapture(hwnd);
+            let mut cur = POINT { x: 0, y: 0 };
+            let _ = GetCursorPos(&mut cur);
+            let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let _ = GetWindowRect(hwnd, &mut rect);
+            if let Ok(mut st) = BALL_STATE.lock() {
+                st.dragging = false;
+                st.start_cursor = (cur.x, cur.y);
+                st.start_win = (rect.left, rect.top);
+            }
+            return 0;
+        },
+        WM_MOUSEMOVE => unsafe {
+            if GetCapture() == hwnd {
+                let mut cur = POINT { x: 0, y: 0 };
+                if GetCursorPos(&mut cur) != 0 {
+                    let move_to = if let Ok(mut st) = BALL_STATE.lock() {
+                        let dx = cur.x - st.start_cursor.0;
+                        let dy = cur.y - st.start_cursor.1;
+                        if !st.dragging && (dx.abs() > 4 || dy.abs() > 4) {
+                            st.dragging = true;
+                        }
+                        if st.dragging {
+                            Some(clamp_ball_pos(st.start_win.0 + dx, st.start_win.1 + dy, st.size))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((nx, ny)) = move_to {
+                        SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            nx,
+                            ny,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+            return 0;
+        },
+        WM_LBUTTONUP => unsafe {
+            if GetCapture() == hwnd {
+                let _ = ReleaseCapture();
+            }
+            let was_dragging = BALL_STATE.lock().map(|mut st| {
+                let d = st.dragging;
+                st.dragging = false;
+                d
+            }).unwrap_or(false);
+            if was_dragging {
+                let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                if GetWindowRect(hwnd, &mut rect) != 0 {
+                    if let Some(tx) = EVENT_TX.get() {
+                        let _ = tx.send(NativeEvent::BallMoved(rect.left, rect.top));
+                    }
+                    wake_app();
+                }
+            } else {
+                if let Some(tx) = EVENT_TX.get() {
+                    let _ = tx.send(NativeEvent::BallLeftClick);
+                }
+                wake_app();
+            }
+            return 0;
+        },
+        WM_CAPTURECHANGED => {
+            if let Ok(mut st) = BALL_STATE.lock() {
+                st.dragging = false;
+            }
+        }
+        WM_RBUTTONUP => unsafe {
+            let mut cur = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut cur) != 0 {
+                if let Some(tx) = EVENT_TX.get() {
+                    let _ = tx.send(NativeEvent::BallRightClick(cur.x, cur.y));
+                }
+                wake_app();
+            }
+            return 0;
+        },
+        _ => {}
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn ensure_ball_window() -> HWND {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDC_ARROW, SetTimer, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    };
+    let existing = BALL_HWND.load(Ordering::Relaxed);
+    if existing != 0 {
+        return existing as HWND;
+    }
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        if !BALL_CLASS_REGISTERED.swap(true, Ordering::Relaxed) {
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(ball_wndproc),
+                hInstance: hinst,
+                lpszClassName: BALL_CLASS.as_ptr(),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hIcon: std::ptr::null_mut(),
+                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+            };
+            RegisterClassW(&wc);
+        }
+        let ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let hwnd = CreateWindowExW(
+            ex_style,
+            BALL_CLASS.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            44,
+            44,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        );
+        if !hwnd.is_null() {
+            BALL_HWND.store(hwnd as usize, Ordering::Relaxed);
+            SetTimer(hwnd, BALL_TIMER_ID, 500, None);
+        }
+        hwnd
+    }
+}
+
+unsafe fn destroy_floating_ball() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::KillTimer;
+    let hwnd = BALL_HWND.swap(0, Ordering::Relaxed) as HWND;
+    if !hwnd.is_null() {
+        unsafe {
+            let _ = KillTimer(hwnd, BALL_TIMER_ID);
+            DestroyWindow(hwnd);
+        }
+    }
+}
+
+fn render_ball_layered(hwnd: HWND, size: i32, color: (u8, u8, u8), opacity: f32) {
+    use windows_sys::Win32::Foundation::SIZE;
+    use windows_sys::Win32::Graphics::Gdi::{
+        AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+        CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
+        ReleaseDC, SelectObject,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
+
+    unsafe {
+        let screen_dc = GetDC(std::ptr::null_mut());
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = size;
+        bmi.bmiHeader.biHeight = -size; // top-down DIB
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hbm = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        if !hbm.is_null() && !bits.is_null() {
+            let old = SelectObject(mem_dc, hbm);
+            let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize);
+            let cx = (size as f32 - 1.0) * 0.5;
+            let cy = cx;
+            let r = (size as f32) * 0.5 - 1.0;
+            let op = opacity.clamp(0.1, 1.0);
+            let (cr, cg, cb) = (color.0 as f32, color.1 as f32, color.2 as f32);
+
+            for y in 0..size {
+                for x in 0..size {
+                    let dx = x as f32 - cx;
+                    let dy = y as f32 - cy;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let edge = (r + 0.5 - dist).clamp(0.0, 1.0);
+                    let a = (edge * op * 255.0).round().clamp(0.0, 255.0) as u32;
+                    let idx = (y * size + x) as usize;
+                    if a == 0 {
+                        pixels[idx] = 0;
+                    } else {
+                        let factor = a as f32 / 255.0;
+                        let pr = (cr * factor).round().clamp(0.0, 255.0) as u32;
+                        let pg = (cg * factor).round().clamp(0.0, 255.0) as u32;
+                        let pb = (cb * factor).round().clamp(0.0, 255.0) as u32;
+                        pixels[idx] = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                    }
+                }
+            }
+
+            let wnd_size = SIZE { cx: size, cy: size };
+            let pt_src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                std::ptr::null(),
+                &wnd_size,
+                mem_dc,
+                &pt_src,
+                0,
+                &blend,
+                ULW_ALPHA,
+            );
+            SelectObject(mem_dc, old);
+            DeleteObject(hbm);
+        }
+        DeleteDC(mem_dc);
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
+    }
+}
+
+pub fn sync_floating_ball(
+    enabled: bool,
+    diameter: f32,
+    color: (u8, u8, u8),
+    opacity: f32,
+    pos: Option<(i32, i32)>,
+) -> Option<(i32, i32)> {
+    use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows_sys::Win32::UI::WindowsAndMessaging::HWND_TOPMOST;
+
+    BALL_ENABLED.store(enabled, Ordering::Relaxed);
+    if !enabled {
+        let hwnd = BALL_HWND.load(Ordering::Relaxed) as HWND;
+        if !hwnd.is_null() {
+            unsafe { ShowWindow(hwnd, SW_HIDE); }
+        }
+        return None;
+    }
+
+    let hwnd = ensure_ball_window();
+    if hwnd.is_null() {
+        return None;
+    }
+
+    let scale = unsafe { (GetDpiForSystem() as f32 / 96.0).max(1.0) };
+    let size = (diameter * scale).round().clamp(14.0, 240.0) as i32;
+    if let Ok(mut st) = BALL_STATE.lock() {
+        st.size = size;
+    }
+
+    let (x, y) = match pos {
+        Some((px, py)) => clamp_ball_pos(px, py, size),
+        None => default_ball_pos(size),
+    };
+
+    render_ball_layered(hwnd, size, color, opacity);
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            size,
+            size,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        ShowWindow(hwnd, SW_SHOWNA);
+    }
+    Some((x, y))
+}
+
+/// 返回 (cursor_x, cursor_y, work_left, work_top, work_right, work_bottom)（逻辑像素）。
+pub fn cursor_and_work_area(at_cursor: Option<(i32, i32)>) -> (f32, f32, f32, f32, f32, f32) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
+    use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+
+    let pt = match at_cursor {
+        Some((x, y)) => POINT { x, y },
+        None => {
+            let mut p = POINT { x: 0, y: 0 };
+            unsafe { let _ = GetCursorPos(&mut p); }
+            p
+        }
+    };
+    let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let work = unsafe {
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 {
+            mi.rcWork
+        } else {
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
+        }
+    };
+    let scale = unsafe { (GetDpiForSystem() as f32 / 96.0).max(1.0) };
+    (
+        pt.x as f32 / scale,
+        pt.y as f32 / scale,
+        work.left as f32 / scale,
+        work.top as f32 / scale,
+        work.right as f32 / scale,
+        work.bottom as f32 / scale,
+    )
+}
+
+/// 为独立快捷窗口去掉任务栏图标并强制置顶。
+pub fn apply_quick_window_style(title: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, HWND_TOPMOST, IsWindowVisible};
+    const WS_EX_APPWINDOW_ISIZE: isize = 0x0004_0000;
+    const WS_EX_TOOLWINDOW_ISIZE: isize = 0x0000_0080;
+
+    struct Ctx {
+        pid: u32,
+        target: String,
+        found: HWND,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> i32 {
+        let ctx = unsafe { &mut *(lp as *mut Ctx) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid != ctx.pid { return 1; }
+        if unsafe { IsWindowVisible(hwnd) } == 0 { return 1; }
+        let text = window_text_of(hwnd);
+        if text == ctx.target {
+            ctx.found = hwnd;
+            return 0;
+        }
+        1
+    }
+    let mut ctx = Ctx {
+        pid: unsafe { GetCurrentProcessId() },
+        target: title.to_string(),
+        found: std::ptr::null_mut(),
+    };
+    unsafe { EnumWindows(Some(cb), &mut ctx as *mut _ as isize) };
+    let hwnd = ctx.found;
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let new_ex = (ex | WS_EX_TOOLWINDOW_ISIZE) & !WS_EX_APPWINDOW_ISIZE;
+        if new_ex != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+        }
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+        );
+    }
+    true
 }
 
 #[cfg(test)]

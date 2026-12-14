@@ -30,7 +30,7 @@ impl Default for Folder {
     }
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub folders: Vec<Folder>,
@@ -45,6 +45,38 @@ pub struct Settings {
     pub staging: Vec<String>,
     /// 快捷弹出菜单条目（常用文件/文件夹路径）。
     pub quick_items: Vec<String>,
+    /// 是否开启桌面悬浮球。
+    pub ball_enabled: bool,
+    /// 悬浮球直径（逻辑像素）。
+    pub ball_diameter: f32,
+    /// 悬浮球颜色（#rrggbb）。
+    pub ball_color: String,
+    /// 悬浮球透明度（0.1..=1.0）。
+    pub ball_opacity: f32,
+    /// 悬浮球最后位置（物理屏幕坐标）。
+    pub ball_pos: Option<(i32, i32)>,
+    /// 独立快捷窗口全局快捷键（默认 alt+1）。
+    pub quick_window_hotkey: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            folders: Vec::new(),
+            window_pos: None,
+            window_visible: false,
+            view_mode: String::new(),
+            theme: String::new(),
+            staging: Vec::new(),
+            quick_items: Vec::new(),
+            ball_enabled: true,
+            ball_diameter: 44.0,
+            ball_color: "#3b82f6".into(),
+            ball_opacity: 0.85,
+            ball_pos: None,
+            quick_window_hotkey: "alt+1".into(),
+        }
+    }
 }
 
 impl Settings {
@@ -72,6 +104,22 @@ impl Settings {
         }
         if !matches!(s.view_mode.as_str(), "list" | "icons") {
             s.view_mode = "list".into();
+        }
+        if !s.ball_diameter.is_finite() || s.ball_diameter <= 0.0 {
+            s.ball_diameter = 44.0;
+        } else {
+            s.ball_diameter = s.ball_diameter.clamp(14.0, 120.0);
+        }
+        if !s.ball_opacity.is_finite() || s.ball_opacity <= 0.0 {
+            s.ball_opacity = 0.85;
+        } else {
+            s.ball_opacity = s.ball_opacity.clamp(0.1, 1.0);
+        }
+        if parse_hex_color(&s.ball_color).is_none() {
+            s.ball_color = "#3b82f6".into();
+        }
+        if crate::hotkey::parse_hotkey(&s.quick_window_hotkey).is_none() {
+            s.quick_window_hotkey = "alt+1".into();
         }
         let staging_pruned = s.prune_staging();
         let quick_pruned = s.prune_quick_items();
@@ -152,6 +200,19 @@ impl Settings {
         self.quick_items.retain(|p| Path::new(p).exists());
         self.quick_items.len() != before
     }
+}
+
+pub fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
+    let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+    if hex.len() != 6 || !hex.is_ascii() { return None; }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+pub fn format_hex_color(r: u8, g: u8, b: u8) -> String {
+    format!("#{:02x}{:02x}{:02x}", r, g, b)
 }
 
 pub fn eq_path(a: &str, b: &str) -> bool {
@@ -261,5 +322,21 @@ mod tests {
         let raw = s.quick_items[0].clone();
         assert!(s.remove_quick_item(&raw.replace('/', "\\").to_ascii_uppercase()));
         assert!(s.quick_items.is_empty());
+    }
+
+    #[test]
+    fn ball_settings_defaults_and_hex_color() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(s.ball_enabled);
+        assert_eq!(s.ball_diameter, 44.0);
+        assert_eq!(s.ball_color, "#3b82f6");
+        assert_eq!(s.ball_opacity, 0.85);
+        assert_eq!(s.quick_window_hotkey, "alt+1");
+        assert!(s.ball_pos.is_none());
+
+        assert_eq!(parse_hex_color("#3b82f6"), Some((0x3b, 0x82, 0xf6)));
+        assert_eq!(parse_hex_color("FF00AA"), Some((0xff, 0x00, 0xaa)));
+        assert_eq!(parse_hex_color("bad"), None);
+        assert_eq!(format_hex_color(0x3b, 0x82, 0xf6), "#3b82f6");
     }
 }
