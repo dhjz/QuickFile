@@ -241,6 +241,9 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let mut ver_text: Vec<u16> = format!("版本号: {}", env!("CARGO_PKG_VERSION")).encode_utf16().collect();
     ver_text.push(0);
     unsafe { AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, ver_text.as_ptr()); }
+    let mut upd_text: Vec<u16> = "检查更新".encode_utf16().collect();
+    upd_text.push(0);
+    unsafe { AppendMenuW(menu, MF_STRING, 6, upd_text.as_ptr()); }
     let mut quit_text: Vec<u16> = "退出".encode_utf16().collect();
     quit_text.push(0);
     unsafe { AppendMenuW(menu, MF_STRING, 4, quit_text.as_ptr()); }
@@ -259,6 +262,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         3 => Some(TrayClick::Refresh),
         4 => Some(TrayClick::Quit),
         5 => Some(TrayClick::ToggleBall),
+        6 => Some(TrayClick::CheckUpdate),
         n if n >= 100 => Some(TrayClick::Plugin((n - 100) as usize)),
         _ => None,
     };

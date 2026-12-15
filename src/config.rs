@@ -30,6 +30,7 @@ pub struct Config {
     pub system_icons: bool,
     pub notepadpp: String,
     pub bandizip: String,
+    pub update_mirror: String,
     pub menu: Vec<MenuCommand>,
 }
 
@@ -63,6 +64,7 @@ impl Default for Config {
             system_icons: true,
             notepadpp: r"E:\Program Files\Notepad++\notepad++.exe".into(),
             bandizip: r"E:\Program Files (x86)\BindZip\Bandizip.exe".into(),
+            update_mirror: "https://x.199311.xyz/".into(),
             menu: vec![],
         }
     }
@@ -128,7 +130,8 @@ impl Config {
              show_hidden = {}\n\
              system_icons = {}\n\
              notepadpp = \"{}\"\n\
-             bandizip = \"{}\"\n",
+             bandizip = \"{}\"\n\
+             update_mirror = \"{}\"\n",
             esc(&self.title),
             self.width,
             self.height,
@@ -150,6 +153,7 @@ impl Config {
             self.system_icons,
             esc(&self.notepadpp),
             esc(&self.bandizip),
+            esc(&self.update_mirror),
         );
         for m in &self.menu {
             out.push_str(&format!(
@@ -210,6 +214,7 @@ pub fn parse(text: &str) -> Config {
             "system_icons" => cfg.system_icons = flag(&value, cfg.system_icons),
             "notepadpp" => cfg.notepadpp = value,
             "bandizip" => cfg.bandizip = value,
+            "update_mirror" => cfg.update_mirror = value,
             _ => {}
         }
     }
@@ -295,6 +300,7 @@ mod tests {
         assert!(!cfg.show_folder_size);
         assert!(cfg.resize_edges && cfg.auto_refresh && cfg.show_hidden);
         assert_eq!(cfg.hotkey_toggle, "alt+q");
+        assert_eq!(cfg.update_mirror, "https://x.199311.xyz/");
         assert_eq!(cfg.menu.len(), 2);
         assert_eq!(cfg.menu[0].command, "code %1");
     }
@@ -331,10 +337,12 @@ mod tests {
         cfg.opacity = 0.85;
         cfg.z_order = "normal".into();
         cfg.show_folder_size = true;
+        cfg.update_mirror = "".into();
         let reparsed = parse(&cfg.to_toml());
         assert!((reparsed.opacity - 0.85).abs() < 1e-3);
         assert_eq!(reparsed.z_order, "normal");
         assert!(reparsed.show_folder_size);
+        assert_eq!(reparsed.update_mirror, "");
         assert_eq!(reparsed.menu.len(), cfg.menu.len());
     }
 }

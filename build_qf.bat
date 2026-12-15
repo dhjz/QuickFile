@@ -78,6 +78,8 @@ if exist "%~dp0config\config.toml" copy /y "%~dp0config\config.toml" "%~dp0targe
 set "ZIP=%~dp0dist\QuickFile.%VER%.win_x64.zip"
 echo [QuickFile] Packaging "!ZIP!"...
 powershell -NoProfile -Command "Compress-Archive -Path '%~dp0target\release\QuickFile.exe','%~dp0config\config.toml' -DestinationPath '!ZIP!' -Force"
+if errorlevel 1 exit /b %errorlevel%
+call :write_manifest standard "QuickFile.%VER%.win_x64.zip" "!ZIP!"
 exit /b %errorlevel%
 
 :build_plugins
@@ -89,6 +91,18 @@ if exist "%~dp0config\config-plugins.toml" copy /y "%~dp0config\config-plugins.t
 set "ZIP=%~dp0dist\QuickFile_plugins.%VER%.win_x64.zip"
 echo [QuickFile+plugins] Packaging "!ZIP!"...
 powershell -NoProfile -Command "Compress-Archive -Path '%~dp0target\release\QuickFile.exe','%~dp0config\config.toml','%~dp0config\config-plugins.toml' -DestinationPath '!ZIP!' -Force"
+if errorlevel 1 exit /b %errorlevel%
+call :write_manifest plugins "QuickFile_plugins.%VER%.win_x64.zip" "!ZIP!"
+exit /b %errorlevel%
+
+:write_manifest
+set "CH=%~1"
+set "PKG_NAME=%~2"
+set "PKG_PATH=%~3"
+set "MANIFEST=%~dp0dist\latest.json"
+set "NOTES_FILE=%~dp0dist\release_notes.txt"
+echo [QuickFile] Updating "!MANIFEST!" (%CH%)...
+powershell -NoProfile -Command "$mPath='%MANIFEST%'; $nPath='%NOTES_FILE%'; $ver='%VER%'; $ch='%CH%'; $name='%PKG_NAME%'; $size=(Get-Item '%PKG_PATH%').Length; $notes=\"QuickFile $ver\"; if(Test-Path $nPath){ $notes=(Get-Content $nPath -Raw -Encoding UTF8).Trim() }; $data=$null; if(Test-Path $mPath){ try{ $raw=Get-Content $mPath -Raw -Encoding UTF8 | ConvertFrom-Json; if($raw.version -eq $ver){ $data=$raw } } catch{} }; $pkgs=@{}; if($data -and $data.packages){ foreach($p in $data.packages.PSObject.Properties){ $pkgs[$p.Name]=$p.Value } }; $pkgs[$ch]=[ordered]@{ name=$name; url=\"https://github.com/dhjz/QuickFile/releases/latest/download/$name\"; size=[int64]$size }; $out=[ordered]@{ version=$ver; notes=$notes; packages=$pkgs }; $json=$out | ConvertTo-Json -Depth 4; [System.IO.File]::WriteAllText($mPath, $json, (New-Object System.Text.UTF8Encoding($false)))"
 exit /b %errorlevel%
 
 :fail

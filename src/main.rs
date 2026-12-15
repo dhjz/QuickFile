@@ -8,6 +8,7 @@ mod hotkey;
 mod log;
 mod plugins;
 mod settings;
+mod updater;
 #[cfg(windows)]
 mod win;
 

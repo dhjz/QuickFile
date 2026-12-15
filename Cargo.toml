@@ -20,14 +20,16 @@ incremental = false
 
 [features]
 default = []
-plugin-weather = ["dep:ureq", "dep:windows"]
+plugin-weather = ["dep:windows"]
 plugins = ["plugin-weather"]
 
 [dependencies]
 cpui = { version = "=0.2.0", features = ["png"] }
+crc32fast = "1"
+flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ureq = { version = "=3.0.0", default-features = false, features = ["native-tls", "gzip"], optional = true }
+ureq = { version = "=3.0.0", default-features = false, features = ["native-tls", "gzip"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

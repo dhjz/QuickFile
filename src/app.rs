@@ -146,6 +146,7 @@ pub(crate) enum TrayClick {
     ToggleBall,
     Settings,
     Refresh,
+    CheckUpdate,
     Plugin(usize),
     Quit,
 }
@@ -224,6 +225,16 @@ struct Sha256State {
     result: Option<Result<String, String>>,
 }
 
+#[derive(Debug, Clone)]
+enum UpdateStage {
+    Checking,
+    UpToDate { current: String },
+    Available(crate::updater::UpdateInfo),
+    Downloading { downloaded: u64, total: u64 },
+    Extracting,
+    Error(String),
+}
+
 pub struct FilesApp {
     cfg: Config,
     settings: Settings,
@@ -262,6 +273,11 @@ pub struct FilesApp {
     /// 查看文件 SHA256 弹窗
     sha256_dialog: Option<Sha256State>,
     pending_open_sha256: bool,
+    /// 软件更新状态与后台任务通道
+    update_stage: Option<UpdateStage>,
+    update_rx: Option<std::sync::mpsc::Receiver<crate::updater::UpdateProgress>>,
+    pending_open_update: bool,
+    pending_apply_update: Option<PathBuf>,
     /// 待执行的右键/键盘动作，在 ui 外做（避免 ui 借用冲突）
     pending: Vec<PendingAction>,
     /// 待写入剪贴板的路径文本（ui.copy_text 只能在 ui() 里调）
@@ -381,6 +397,10 @@ impl FilesApp {
             pending_open_conflict: false,
             sha256_dialog: None,
             pending_open_sha256: false,
+            update_stage: None,
+            update_rx: None,
+            pending_open_update: false,
+            pending_apply_update: None,
             zip_folder: None,
             zip_paths: Vec::new(),
             zip_text: String::new(),
@@ -989,6 +1009,78 @@ impl FilesApp {
         self.pending_open_sha256 = true;
     }
 
+    fn wake_fn(&self) -> Option<Box<dyn Fn() + Send + Sync>> {
+        self.waker.as_ref().map(|w| {
+            let w = w.clone();
+            Box::new(move || w.wake()) as Box<dyn Fn() + Send + Sync>
+        })
+    }
+
+    fn start_check_update(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        self.update_stage = Some(UpdateStage::Checking);
+        self.pending_open_update = true;
+        crate::updater::spawn_check(self.cfg.update_mirror.clone(), tx, self.wake_fn());
+    }
+
+    fn start_download_update(&mut self, info: crate::updater::UpdateInfo) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        self.update_stage = Some(UpdateStage::Downloading {
+            downloaded: 0,
+            total: info.size,
+        });
+        crate::updater::spawn_download_and_extract(info, tx, self.wake_fn());
+    }
+
+    fn poll_update_events(&mut self) {
+        let mut finished = false;
+        if let Some(rx) = &self.update_rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    crate::updater::UpdateProgress::Checking => {
+                        self.update_stage = Some(UpdateStage::Checking);
+                    }
+                    crate::updater::UpdateProgress::CheckDone(Ok(
+                        crate::updater::CheckResult::UpToDate { current },
+                    )) => {
+                        self.update_stage = Some(UpdateStage::UpToDate { current });
+                        finished = true;
+                    }
+                    crate::updater::UpdateProgress::CheckDone(Ok(
+                        crate::updater::CheckResult::Available(info),
+                    )) => {
+                        self.update_stage = Some(UpdateStage::Available(info));
+                        finished = true;
+                    }
+                    crate::updater::UpdateProgress::CheckDone(Err(err)) => {
+                        self.update_stage = Some(UpdateStage::Error(err));
+                        finished = true;
+                    }
+                    crate::updater::UpdateProgress::Downloading { downloaded, total } => {
+                        self.update_stage = Some(UpdateStage::Downloading { downloaded, total });
+                    }
+                    crate::updater::UpdateProgress::Extracting => {
+                        self.update_stage = Some(UpdateStage::Extracting);
+                    }
+                    crate::updater::UpdateProgress::ReadyToApply(staging) => {
+                        self.update_stage = Some(UpdateStage::Extracting);
+                        self.pending_apply_update = Some(staging);
+                        finished = true;
+                    }
+                    crate::updater::UpdateProgress::Error(err) => {
+                        self.update_stage = Some(UpdateStage::Error(err));
+                        finished = true;
+                    }
+                }
+            }
+        }
+        if finished {
+            self.update_rx = None;
+        }
+    }
+
     fn panel(&mut self, ui: &mut Ui<'_>) {
         // 外部文件拖入：落到底部暂存区则只保存快链，落到上方文件夹区则复制文件。
         // 外部 OLE 拖放时 winit 不一定先触发 CursorMoved，用 Win32 实时光标坐标兜底判断落点。
@@ -1493,6 +1585,124 @@ impl FilesApp {
             if close {
                 ui.close_dialog("sha256");
                 self.sha256_dialog = None;
+            }
+        }
+
+        // 软件更新弹窗。
+        if self.pending_open_update {
+            self.pending_open_update = false;
+            ui.open_dialog("update");
+        }
+        if let Some(stage) = self.update_stage.clone() {
+            let mut close = false;
+            let mut retry_check = false;
+            let mut start_info: Option<crate::updater::UpdateInfo> = None;
+            let dark = self.is_dark();
+            ui.dialog("update").title("软件更新").children(|ui| {
+                ui.text(format!(
+                    "当前版本：v{}（{}）",
+                    crate::updater::current_version(),
+                    crate::updater::channel_label()
+                )).text_sm().muted();
+
+                match &stage {
+                    UpdateStage::Checking => {
+                        ui.text("正在检查新版本，请稍候...").text_sm();
+                        ui.row().gap(8).children(|ui| {
+                            if ui.button("取消").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    UpdateStage::UpToDate { current } => {
+                        ui.text(format!("当前已是最新版本（v{current}）。")).text_sm();
+                        ui.row().gap(8).children(|ui| {
+                            if ui.button("重新检查").clicked() {
+                                retry_check = true;
+                            }
+                            if ui.button("关闭").primary().clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    UpdateStage::Available(info) => {
+                        ui.text(format!(
+                            "发现新版本：v{} → v{}",
+                            info.current, info.latest
+                        )).text_sm();
+                        let size_str = if info.size > 0 {
+                            format_size(info.size)
+                        } else {
+                            "未知大小".into()
+                        };
+                        ui.text(format!("安装包：{}（{}）", info.package_name, size_str))
+                            .text_sm()
+                            .muted();
+                        if !info.notes.trim().is_empty() {
+                            ui.text(info.notes.trim()).text_sm();
+                        }
+                        ui.text("点击「立即更新」后将下载并覆盖程序与默认配置，完成后自动重启。")
+                            .text_sm()
+                            .muted();
+                        ui.row().gap(8).children(|ui| {
+                            if ui.button("立即更新").primary().clicked() {
+                                start_info = Some(info.clone());
+                            }
+                            if ui.button("稍后再说").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    UpdateStage::Downloading { downloaded, total } => {
+                        let ratio = if *total > 0 {
+                            (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let pct = (ratio * 100.0).round() as u32;
+                        let total_str = if *total > 0 {
+                            format_size(*total)
+                        } else {
+                            "未知".into()
+                        };
+                        ui.text(format!(
+                            "正在下载更新包：{pct}%（{} / {}）",
+                            format_size(*downloaded),
+                            total_str
+                        )).text_sm();
+                        let track_bg = if dark { Color::hex(0x2d2d3a) } else { Color::hex(0xe5e7eb) };
+                        let fill_w = (260.0 * ratio).max(if *downloaded > 0 { 4.0 } else { 0.0 });
+                        ui.row().w(260).h(8).bg(track_bg).rounded(4).children(|ui| {
+                            if fill_w > 0.0 {
+                                ui.row().w(fill_w).h(8).bg(Color::hex(0x3b82f6)).rounded(4).children(|_| {});
+                            }
+                        });
+                    }
+                    UpdateStage::Extracting => {
+                        ui.text("正在校验并解压更新包，即将自动覆盖重启...").text_sm();
+                    }
+                    UpdateStage::Error(err) => {
+                        ui.text(format!("更新失败：{err}")).text_sm();
+                        ui.text("可在「设置 → 更新镜像」切换其他加速镜像或直连后重试。").text_sm().muted();
+                        ui.row().gap(8).children(|ui| {
+                            if ui.button("重试").primary().clicked() {
+                                retry_check = true;
+                            }
+                            if ui.button("关闭").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                }
+            });
+            if let Some(info) = start_info {
+                self.start_download_update(info);
+            } else if retry_check {
+                self.start_check_update();
+            } else if close {
+                ui.close_dialog("update");
+                self.update_stage = None;
+                self.update_rx = None;
             }
         }
 
@@ -2506,6 +2716,43 @@ impl FilesApp {
                         }
                     }
                 });
+                ui.field("更新镜像").children(|ui| {
+                    let cur = self.cfg.update_mirror.trim().to_string();
+                    let in_presets = crate::updater::MIRROR_PRESETS
+                        .iter()
+                        .any(|(u, _)| *u == cur);
+                    let mut selected = if in_presets {
+                        cur.clone()
+                    } else {
+                        "__custom__".into()
+                    };
+                    let mut opts: Vec<(String, &'static str)> = crate::updater::MIRROR_PRESETS
+                        .iter()
+                        .map(|(u, label)| ((*u).to_string(), *label))
+                        .collect();
+                    if !in_presets {
+                        opts.push(("__custom__".into(), "自定义"));
+                    }
+                    ui.row().gap(6).items_center().children(|ui| {
+                        if ui.select(&mut selected, &opts).small().changed() && selected != "__custom__" {
+                            self.cfg.update_mirror = selected;
+                            cfg_changed = true;
+                        }
+                        cfg_changed |= ui.text_input(&mut self.cfg.update_mirror).w(140).changed();
+                    });
+                });
+                ui.field("软件更新").children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.text(format!(
+                            "v{}（{}）",
+                            crate::updater::current_version(),
+                            crate::updater::channel_label()
+                        )).muted();
+                        if ui.button("检查更新").small().clicked() {
+                            self.start_check_update();
+                        }
+                    });
+                });
             });
             ui.text(format!(
                 "当前快捷键：{}（主窗口） / {}（快捷窗口）",
@@ -2955,6 +3202,16 @@ impl App for FilesApp {
                             app.focus_window(main_window());
                         }
                         TrayClick::Refresh => self.rebuild_lists(),
+                        TrayClick::CheckUpdate => {
+                            if !app.is_window_visible(main_window()) {
+                                app.show_window(main_window());
+                                self.settings.window_visible = true;
+                                just_shown = true;
+                                self.persist();
+                            }
+                            app.focus_window(main_window());
+                            self.start_check_update();
+                        }
                         TrayClick::Plugin(idx) => {
                             if let Some(p) = self.plugins.get(idx) {
                                 (p.toggle)();
@@ -2969,6 +3226,23 @@ impl App for FilesApp {
                             return;
                         }
                     },
+                }
+            }
+        }
+
+        self.poll_update_events();
+        if let Some(staging) = self.pending_apply_update.take() {
+            match crate::updater::launch_apply_and_restart(&staging) {
+                Ok(()) => {
+                    for p in self.plugins.drain(..) {
+                        (p.stop)();
+                    }
+                    self.persist();
+                    app.quit();
+                    return;
+                }
+                Err(err) => {
+                    self.update_stage = Some(UpdateStage::Error(err));
                 }
             }
         }
