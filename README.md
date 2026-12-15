@@ -133,3 +133,28 @@ files-cpui/
 1. 在 `plugins/<name>/` 下实现插件逻辑，并在 `src/plugins.rs` 的 `start_all()` 中注册 `PluginEntry { label, toggle, stop }`；
 2. 在 `Cargo.toml` 中为新插件声明可选 feature 并加入 `plugins = [...]` 聚合列表；
 3. 在 `config/config-plugins.toml` 中新增 `[<name>]` 配置段即可。
+
+## 软件更新与自动发版
+
+### 应用内更新
+
+- 在**托盘右键菜单**或**设置面板**点击「检查更新」，仅在手动触发时联网检查。
+- 依据编译特性自动匹配纯净版（`QuickFile.<version>.win_x64.zip`）或插件版（`QuickFile_plugins.<version>.win_x64.zip`），从 GitHub Releases 下载并校验解压后自动覆盖重启（保留 `data/` 下的 `config.json` 与日志）。
+- 可在「设置 → 更新镜像」或 `config.toml` 的 `update_mirror` 中切换加速镜像（默认 `https://x.199311.xyz/`，备选 `https://proxy.vvvv.ee/`、`https://gh-proxy.org/`、`https://cdn.gh-proxy.org/`，留空则直连 GitHub）。
+
+### 自动发版操作示例（GitHub Actions）
+
+仓库已配置 [.github/workflows/release.yml](.github/workflows/release.yml)，推送版本 Tag 后会自动在 `windows-latest` 上跑单测、双版本构建打包、生成 `latest.json` 并发布到 GitHub Releases：
+
+```powershell
+# 1. 修改 Cargo.toml 中的 version（例如改为 1.0.3），提交并推送
+git add -A
+git commit -m "release v1.0.3"
+git push
+
+# 2. 创建带更新说明的 Tag 并推送（Tag 版本须与 Cargo.toml 一致）
+git tag -a v1.0.3 -m "更新说明内容"
+git push origin v1.0.3
+```
+
+> 也可直接在 GitHub 仓库 **Actions → Release QuickFile → Run workflow** 手动触发；本机通过 `build_qf.bat 9` 打包时同样会自动在 `dist/` 下生成 `latest.json`。
