@@ -70,9 +70,9 @@ impl Default for Settings {
             staging: Vec::new(),
             quick_items: Vec::new(),
             ball_enabled: true,
-            ball_diameter: 44.0,
+            ball_diameter: 30.0,
             ball_color: "#3b82f6".into(),
-            ball_opacity: 0.85,
+            ball_opacity: 0.4,
             ball_pos: None,
             quick_window_hotkey: "alt+1".into(),
         }
@@ -106,12 +106,12 @@ impl Settings {
             s.view_mode = "list".into();
         }
         if !s.ball_diameter.is_finite() || s.ball_diameter <= 0.0 {
-            s.ball_diameter = 44.0;
+            s.ball_diameter = 30.0;
         } else {
             s.ball_diameter = s.ball_diameter.clamp(14.0, 120.0);
         }
         if !s.ball_opacity.is_finite() || s.ball_opacity <= 0.0 {
-            s.ball_opacity = 0.85;
+            s.ball_opacity = 0.4;
         } else {
             s.ball_opacity = s.ball_opacity.clamp(0.1, 1.0);
         }
@@ -328,9 +328,9 @@ mod tests {
     fn ball_settings_defaults_and_hex_color() {
         let s: Settings = serde_json::from_str("{}").unwrap();
         assert!(s.ball_enabled);
-        assert_eq!(s.ball_diameter, 44.0);
+        assert_eq!(s.ball_diameter, 30.0);
         assert_eq!(s.ball_color, "#3b82f6");
-        assert_eq!(s.ball_opacity, 0.85);
+        assert_eq!(s.ball_opacity, 0.4);
         assert_eq!(s.quick_window_hotkey, "alt+1");
         assert!(s.ball_pos.is_none());
 
