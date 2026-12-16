@@ -2716,6 +2716,43 @@ impl FilesApp {
                         }
                     }
                 });
+                #[cfg(windows)]
+                ui.field("单屏返回桌面").children(|ui| {
+                    ui.column().gap(4).children(|ui| {
+                        if ui.checkbox(&mut self.settings.single_monitor_win_d, "仅最小化/还原鼠标所在屏幕的窗口").changed() {
+                            self.persist();
+                            if let Some(native) = &self.native {
+                                let active_spec = if self.settings.single_monitor_win_d {
+                                    self.settings.single_monitor_desktop_hotkey.as_str()
+                                } else {
+                                    ""
+                                };
+                                native.update_monitor_desktop_hotkey(active_spec);
+                            }
+                        }
+                        ui.text("使用下方快捷键触发；管理员权限窗口受系统 UIPI 限制会跳过").muted();
+                    });
+                });
+                #[cfg(windows)]
+                ui.field("单屏桌面热键").children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        if ui.text_input(&mut self.settings.single_monitor_desktop_hotkey).w(120).changed() {
+                            let spec = self.settings.single_monitor_desktop_hotkey.trim().to_string();
+                            if spec.is_empty() || parse_hotkey(&spec).is_some() {
+                                self.persist();
+                                if let Some(native) = &self.native {
+                                    let active_spec = if self.settings.single_monitor_win_d {
+                                        spec.as_str()
+                                    } else {
+                                        ""
+                                    };
+                                    native.update_monitor_desktop_hotkey(active_spec);
+                                }
+                            }
+                        }
+                        ui.text("勾选上方开关后生效（默认 alt+d，留空禁用）").muted();
+                    });
+                });
                 ui.field("更新镜像").children(|ui| {
                     let cur = self.cfg.update_mirror.trim().to_string();
                     let in_presets = crate::updater::MIRROR_PRESETS
@@ -3261,7 +3298,16 @@ impl App for FilesApp {
         // 原生层：托盘 + 全局热键在第一次 update 里装好（waker 就绪后）。
         #[cfg(windows)]
         if self.native.is_none() {
+            crate::monitor_desktop::set_logger(|msg| log::info(msg));
             self.native = Native::setup(&self.cfg, &self.settings.quick_window_hotkey);
+            if let Some(native) = &self.native {
+                let active_spec = if self.settings.single_monitor_win_d {
+                    self.settings.single_monitor_desktop_hotkey.as_str()
+                } else {
+                    ""
+                };
+                native.update_monitor_desktop_hotkey(active_spec);
+            }
         }
         #[cfg(windows)]
         if !self.ball_synced && self.native.is_some() {

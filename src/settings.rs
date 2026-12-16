@@ -57,6 +57,10 @@ pub struct Settings {
     pub ball_pos: Option<(i32, i32)>,
     /// 独立快捷窗口全局快捷键（默认 alt+1）。
     pub quick_window_hotkey: String,
+    /// 是否接管 Win+D，仅最小化/还原鼠标所在屏幕的窗口。
+    pub single_monitor_win_d: bool,
+    /// 单屏返回桌面替代热键（默认 alt+d，勾选“单屏返回桌面”后生效）。
+    pub single_monitor_desktop_hotkey: String,
 }
 
 impl Default for Settings {
@@ -75,6 +79,8 @@ impl Default for Settings {
             ball_opacity: 0.4,
             ball_pos: None,
             quick_window_hotkey: "alt+1".into(),
+            single_monitor_win_d: false,
+            single_monitor_desktop_hotkey: "alt+d".into(),
         }
     }
 }
@@ -120,6 +126,11 @@ impl Settings {
         }
         if crate::hotkey::parse_hotkey(&s.quick_window_hotkey).is_none() {
             s.quick_window_hotkey = "alt+1".into();
+        }
+        if !s.single_monitor_desktop_hotkey.trim().is_empty()
+            && crate::hotkey::parse_hotkey(&s.single_monitor_desktop_hotkey).is_none()
+        {
+            s.single_monitor_desktop_hotkey = "alt+d".into();
         }
         let staging_pruned = s.prune_staging();
         let quick_pruned = s.prune_quick_items();
@@ -332,6 +343,8 @@ mod tests {
         assert_eq!(s.ball_color, "#3b82f6");
         assert_eq!(s.ball_opacity, 0.4);
         assert_eq!(s.quick_window_hotkey, "alt+1");
+        assert!(!s.single_monitor_win_d);
+        assert_eq!(s.single_monitor_desktop_hotkey, "alt+d");
         assert!(s.ball_pos.is_none());
 
         assert_eq!(parse_hex_color("#3b82f6"), Some((0x3b, 0x82, 0xf6)));

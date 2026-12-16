@@ -128,6 +128,7 @@ fn wake_app() { if let Some(w) = WAKE.get() { w(); } }
 const WM_TRAY: u32 = WM_USER + 1;
 const HOTKEY_ID: i32 = 1;
 const HOTKEY_QUICK_ID: i32 = 2;
+const HOTKEY_MONITOR_DESKTOP_ID: i32 = 3;
 static BALL_ENABLED: AtomicBool = AtomicBool::new(true);
 const CLASS: &[u16] = &[
     'F' as u16, 'i' as u16, 'l' as u16, 'e' as u16, 's' as u16, 'C' as u16, 'p' as u16,
@@ -195,6 +196,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = tx.send(NativeEvent::ToggleQuickWindow);
             }
             wake_app();
+        }
+        WM_HOTKEY if wparam as i32 == HOTKEY_MONITOR_DESKTOP_ID => {
+            crate::monitor_desktop::trigger();
         }
         WM_TRAY => match lparam as u32 {
             WM_LBUTTONDBLCLK => {
@@ -277,6 +281,8 @@ impl Drop for Native {
         unsafe {
             UnregisterHotKey(self.tray_hwnd, HOTKEY_ID);
             UnregisterHotKey(self.tray_hwnd, HOTKEY_QUICK_ID);
+            UnregisterHotKey(self.tray_hwnd, HOTKEY_MONITOR_DESKTOP_ID);
+            crate::monitor_desktop::shutdown();
             destroy_floating_ball();
             let mut data: NOTIFYICONDATAW = std::mem::zeroed();
             data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -321,6 +327,13 @@ impl Native {
     pub fn update_quick_hotkey(&self, spec: &str) {
         unsafe { UnregisterHotKey(self.tray_hwnd, HOTKEY_QUICK_ID); }
         register_hotkey_id(self.tray_hwnd, HOTKEY_QUICK_ID, spec);
+    }
+
+    pub fn update_monitor_desktop_hotkey(&self, spec: &str) {
+        unsafe { UnregisterHotKey(self.tray_hwnd, HOTKEY_MONITOR_DESKTOP_ID); }
+        if !spec.trim().is_empty() {
+            register_hotkey_id(self.tray_hwnd, HOTKEY_MONITOR_DESKTOP_ID, spec);
+        }
     }
 }
 

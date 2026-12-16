@@ -6,6 +6,7 @@ mod create;
 mod fs;
 mod hotkey;
 mod log;
+mod monitor_desktop;
 mod plugins;
 mod settings;
 mod updater;
