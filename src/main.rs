@@ -3,6 +3,7 @@
 mod app;
 mod config;
 mod create;
+mod explorer_up;
 mod fs;
 mod hotkey;
 mod log;

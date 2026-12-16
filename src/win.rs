@@ -283,6 +283,7 @@ impl Drop for Native {
             UnregisterHotKey(self.tray_hwnd, HOTKEY_QUICK_ID);
             UnregisterHotKey(self.tray_hwnd, HOTKEY_MONITOR_DESKTOP_ID);
             crate::monitor_desktop::shutdown();
+            crate::explorer_up::shutdown();
             destroy_floating_ball();
             let mut data: NOTIFYICONDATAW = std::mem::zeroed();
             data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;

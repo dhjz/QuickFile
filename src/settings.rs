@@ -61,6 +61,8 @@ pub struct Settings {
     pub single_monitor_win_d: bool,
     /// 单屏返回桌面替代热键（默认 alt+d，勾选“单屏返回桌面”后生效）。
     pub single_monitor_desktop_hotkey: String,
+    /// 是否开启系统资源管理器空白处双击返回上一级（默认关闭）。
+    pub explorer_blank_double_click_up: bool,
 }
 
 impl Default for Settings {
@@ -81,6 +83,7 @@ impl Default for Settings {
             quick_window_hotkey: "alt+1".into(),
             single_monitor_win_d: false,
             single_monitor_desktop_hotkey: "alt+d".into(),
+            explorer_blank_double_click_up: false,
         }
     }
 }

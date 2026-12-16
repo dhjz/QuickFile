@@ -2753,6 +2753,16 @@ impl FilesApp {
                         ui.text("勾选上方开关后生效（默认 alt+d，留空禁用）").muted();
                     });
                 });
+                #[cfg(windows)]
+                ui.field("资源管理器").children(|ui| {
+                    ui.column().gap(4).children(|ui| {
+                        if ui.checkbox(&mut self.settings.explorer_blank_double_click_up, "系统资源管理器空白处双击返回上一级").changed() {
+                            self.persist();
+                            crate::explorer_up::set_enabled(self.settings.explorer_blank_double_click_up);
+                        }
+                        ui.text("仅作用于资源管理器窗口（不含桌面及打开/保存文件对话框）").muted();
+                    });
+                });
                 ui.field("更新镜像").children(|ui| {
                     let cur = self.cfg.update_mirror.trim().to_string();
                     let in_presets = crate::updater::MIRROR_PRESETS
@@ -3299,6 +3309,8 @@ impl App for FilesApp {
         #[cfg(windows)]
         if self.native.is_none() {
             crate::monitor_desktop::set_logger(|msg| log::info(msg));
+            crate::explorer_up::set_logger(|msg| log::info(msg));
+            crate::explorer_up::set_enabled(self.settings.explorer_blank_double_click_up);
             self.native = Native::setup(&self.cfg, &self.settings.quick_window_hotkey);
             if let Some(native) = &self.native {
                 let active_spec = if self.settings.single_monitor_win_d {
