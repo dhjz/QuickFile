@@ -2,6 +2,9 @@ name: Release QuickFile
 
 on:
   push:
+    branches:
+      - master
+      - main
     tags:
       - 'v*'
       - '[0-9]*.[0-9]*.[0-9]*'
@@ -19,6 +22,7 @@ jobs:
   release:
     name: Build & Release (Windows x64)
     runs-on: windows-latest
+    if: github.event_name != 'push' || github.ref_type == 'tag' || contains(github.event.head_commit.message, 'release')
 
     steps:
       - name: Checkout
@@ -129,7 +133,7 @@ jobs:
           $tag = "${{ steps.meta.outputs.tag }}"
           $files = @(
             "dist/QuickFile.$ver.win_x64.zip",
-            "dist/QuickFile_plugins.$ver.win_x64.zip",
+            "dist/QuickFile.$ver.plugins.win_x64.zip",
             "dist/latest.json"
           )
 
