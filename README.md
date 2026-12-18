@@ -16,17 +16,19 @@
 
 ## 功能
 
-- **窗口**：默认 400×600，最小 200×300，不透明（可在设置里调回透明）；层级（置顶 / 普通 / 桌面底层）、整数像素字体大小（10~24px）、窗口整体边距（`padding`）均可配；无边框，四边可拖动调整大小；拖动位置记忆；右上角关闭按钮隐藏到托盘。
-- **呼出与开机自启**：双击左右 Alt 或配置里写的组合键（默认 `alt+q`）全局显示/隐藏；托盘左键双击切换，右键菜单有显示/隐藏、设置、刷新、退出；再次双击 exe 恢复到上次显示状态。设置面板支持「开机自启」开关，读写当前用户注册表 `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`（键名 `QuickFile`），取消勾选即删除该注册表项。
-- **文件夹**：首次启动自动添加桌面目录；顶部一行集中放「返回上层 / 刷新 / 添加文件夹 / 切换视图 / 设置 / 关闭」。每个条目支持别名(数量)、悬停标题显示全路径、排序字段/顺序、资源管理器中打开、上移/下移、移除；双击子目录进入，点「返回上层」回到根目录；路径失效自动跳过不显示。可选显示文件夹总大小（递归统计，5 秒缓存）。
+- **窗口与主题**：默认 400×600，最小 200×300，不透明（可在设置里调回透明）；支持浅色 / 深色外观主题（`light` / `dark`）、层级（置顶 / 普通 / 桌面底层）、整数像素字体大小（10~24px）、窗口整体边距（`padding`）均可配；无边框，四边可拖动调整大小；拖动位置记忆；右上角关闭按钮隐藏到托盘。
+- **呼出与开机自启**：双击左右 Alt 或配置里写的组合键（默认 `alt+q`）全局显示/隐藏；托盘左键双击切换，右键菜单有显示/隐藏、悬浮球开关、设置、刷新、检查更新、退出；再次双击 exe 恢复到上次显示状态。设置面板支持「开机自启」开关，读写当前用户注册表 `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`（键名 `QuickFile`），取消勾选即删除该注册表项。
+- **文件夹与快速新建**：首次启动自动添加桌面目录；顶部一行集中放「返回上层 / 刷新 / 添加文件夹 / 切换视图 / 设置 / 关闭」。每个条目支持别名(数量)、悬停标题显示全路径、排序字段/顺序、快速新建（文件夹、空白文件、`.txt` / `.md` / `.html` / `.js` / `.css` / `.go`，以及最小可用 `.docx` / `.xlsx` 文档）、资源管理器中打开、PowerShell 中打开、上移/下移、移除；双击子目录进入，点「返回上层」回到根目录；路径失效自动跳过不显示。可选显示文件夹总大小（递归统计，5 秒缓存）。
 - **排序**：修改时间 / 名称 / 类型 / 大小，均支持正序倒序，默认修改时间倒序。
 - **文件列表**：只列当前目录第一层；双击子目录进入下一层；隐藏/系统文件可配（默认显示）。支持列表 / 图标两种显示模式，图标模式悬停显示完整路径、修改时间和大小。
 - **文件暂存区**：面板底部提供文件暂存区，仅保存文件路径快链（不复制文件本身），支持拖入/右键加入、拖出、移除与清空。
+- **快捷入口与桌面悬浮球**：暂存区旁提供「快捷」常用文件/文件夹列表（支持添加、点击直达、右键移除与清空），并支持独立快捷弹出窗口（默认全局热键 `alt+1` 呼出）；桌面默认提供可拖拽的半透明悬浮球（默认 30px、40% 透明度），左键点击切换主窗口、右键在鼠标位置呼出快捷窗，可在设置面板调整开关、直径、颜色与透明度。
+- **桌面与资源管理器增强**：可在设置面板按需开启「单屏返回桌面」（默认热键 `alt+d`，仅最小化/还原鼠标所在屏幕的普通应用窗口）和「系统资源管理器空白处双击返回上一级」（仅在资源管理器前台时按需挂载鼠标钩子，不含桌面与文件对话框）。
 - **交互与冲突处理**：列表模式和图标模式均支持 Ctrl/Shift 多选；定时刷新不打断选择；双击文件用 `ShellExecute` 走系统默认关联；`Ctrl+C` 复制文件本身（`CF_HDROP`，可粘贴到资源管理器），`Ctrl+Shift+C` 复制文件路径文本；外部文件可拖进窗口复制到当前目录，同名时弹出粘贴冲突处理窗口（覆盖 / 跳过 / 自动重命名）；`F2` 重命名、`Delete` 删回收站、`F5` 刷新；文件可直接拖出到浏览器上传框等外部窗口（OLE `DoDragDrop`）。
 - **右键菜单与外部工具**：自绘右键菜单，内置打开 / 打开文件位置 / 复制文件 / 复制路径 / 重命名 / 删除到回收站 / 刷新 / 暂存区等动作；配置 `notepadpp` / `bandizip` 路径后支持「用 Notepad++ 打开」、Bandizip 压缩与自动解压；`config.toml` 的 `[[menu]]` 可追加自定义命令（如 `code %1`）。
 - **图标**：默认调用 Windows 资源管理器系统图标（按扩展名或具体文件缓存），也可在设置中关闭以使用内置矢量图标。
 - **刷新**：FS 监听（Win32 `FindFirstChangeNotification`）+ 每秒兜底轮询 + 手动 F5 / 按钮。
-- **显示记忆**：列表 / 图标模式切换、窗口位置、文件夹列表及暂存区均写入 `config.json`，下次打开沿用；图标 item 宽度可用 `icon_item_width` 配。
+- **显示记忆**：列表 / 图标模式切换、外观主题、窗口位置、悬浮球位置/样式、快捷键、文件夹列表、快捷项及暂存区均写入 `data/config.json`，下次打开沿用；图标 item 宽度可用 `icon_item_width` 配。
 
 ## 配置
 
@@ -43,7 +45,8 @@ z_order = "topmost"        # topmost / normal / bottom
 resize_edges = true
 font_size = 13             # 10~24 整数像素
 padding = 8                # 窗口整体边距 1~24
-view_mode = "list"         # 首次默认；之后以 config.json 记住的为准
+theme = "light"            # 外观主题：light / dark
+view_mode = "list"         # 首次默认；之后以 data/config.json 记住的为准
 icon_item_width = 82       # 图标模式 item 宽度 48~200
 show_folder_size = false   # 文件夹标题显示总大小
 hotkey_toggle = "alt+q"    # 全局显示/隐藏快捷键
@@ -53,15 +56,16 @@ show_hidden = true
 system_icons = true        # 使用 Windows 资源管理器文件图标
 notepadpp = "E:\\Program Files\\Notepad++\\notepad++.exe"
 bandizip = "E:\\Program Files (x86)\\BindZip\\Bandizip.exe"
+update_mirror = "https://x.199311.xyz/"
 
 [[menu]]
 label = "用 VS Code 打开"
 command = "code %1"
 ```
 
-运行时的窗口位置、文件夹列表、排序、暂存区等写同目录 `config.json`，界面里增删/拖动自动保存，不用手改。异常写 `app.log`。
+运行时的窗口位置、文件夹列表、排序、暂存区、快捷项、悬浮球及桌面增强开关等写同目录 `data/config.json`，界面里增删/拖动自动保存，不用手改。异常写 `data/app.log`。
 
-开机自启不保存在 `config.toml` / `config.json`，而是以 Windows 注册表为准：
+开机自启不保存在 `config.toml` / `data/config.json`，而是以 Windows 注册表为准：
 
 ```text
 HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run
@@ -73,8 +77,9 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run
 需要 Rust 1.89+。
 
 ```powershell
-# Windows 本机
-.\build.bat
+# Windows 本机（0=调试运行，1=纯净版，2=插件版，9=双版本打包）
+.\build_qf.bat
+.\build_qf.bat 9
 cargo test
 ```
 
@@ -89,19 +94,30 @@ cargo test        # 本机单测
 ## 目录
 
 ```text
-files-cpui/
-├── Cargo.toml / build.rs / build.bat / build.sh
-├── config/config.toml      配置模板
-├── icons/                  应用图标资源
-├── src/
-│   ├── main.rs             入口、单实例、崩溃日志
-│   ├── app.rs              UI + 事件循环（文件夹管理 / 文件表 / 暂存区 / 设置 / 右键菜单）
-│   ├── win.rs              Win32：双击 Alt、托盘、剪贴板、OLE 拖出、系统图标、注册表自启、层级/透明度、边缘缩放、目录监听
-│   ├── fs.rs               文件扫描 + 排序（纯逻辑，可测）
-│   ├── settings.rs         config.json 运行时状态
-│   ├── config.rs           config.toml 解析
-│   ├── hotkey.rs           快捷键字符串解析
-│   └── log.rs              日志
+QuickFile/
+├── Cargo.toml / build.rs / build_qf.bat / build.sh
+├── .github/workflows/release.yml   GitHub Actions 自动构建发布
+├── config/
+│   ├── config.toml                 主程序配置模板
+│   └── config-plugins.toml         插件配置模板
+├── icons/                          应用图标资源
+├── plugins/                        可选内置插件（--features plugins）
+│   ├── weather/                    桌面透明天气与时钟卡片
+│   └── mail/                       邮箱验证码自动提取浮窗（IMAP + TLS）
+└── src/
+    ├── main.rs                     入口、单实例、崩溃日志
+    ├── app.rs                      UI + 事件循环（文件夹 / 文件表 / 暂存区 / 快捷窗 / 设置 / 右键菜单）
+    ├── win.rs                      Win32：热键、悬浮球、托盘、剪贴板、OLE 拖出、系统图标、自启、目录监听
+    ├── fs.rs                       文件扫描 + 排序（纯逻辑，可测）
+    ├── create.rs                   快速新建文件/文件夹与最小 OOXML（.docx / .xlsx）生成
+    ├── monitor_desktop.rs          单屏「显示桌面 / 还原窗口」
+    ├── explorer_up.rs              系统资源管理器空白处双击返回上一级
+    ├── plugins.rs                  插件注册与生命周期管理
+    ├── updater.rs                  应用内检查更新与校验解压重启
+    ├── settings.rs                 data/config.json 运行时状态
+    ├── config.rs                   config.toml 解析与 data/ 目录管理
+    ├── hotkey.rs                   快捷键字符串解析
+    └── log.rs                      日志
 ```
 
 ## 致谢
@@ -115,18 +131,65 @@ files-cpui/
 ### 已内置插件
 
 - **天气卡片（`plugins/weather`）**：桌面右上角透明天气与时钟小组件，基于 `cpui::Offscreen` + 单线程 `D3D11 / DXGI / DirectComposition` 渲染，挂载在桌面壁纸上方、桌面图标下方，不响应 `Win+D`，支持鼠标穿透与工作集内存自动裁剪（日常约 ~8 MB）。
+- **邮箱验证码（`plugins/mail`）**：基于 IMAP + TLS 的邮箱验证码自动提取浮窗，支持多邮箱账号（`[[mail.accounts]]`）、后台定时轮询与「等码」高频轮询、发件人/主题过滤、自定义正则及中英文上下文多码消歧；收到新验证码后自动复制到剪贴板并弹出展示，支持全局快捷键（默认 `alt+r`）呼出并自动开始等码。
 
 ### 配置与数据目录
 
-- **插件配置**：exe 同目录 `config-plugins.toml`（模板见 `config/config-plugins.toml`），按 `[weather]` 等分段隔离，修改后重启生效；可将 `enabled = false` 关闭对应插件。
+- **插件配置**：exe 同目录 `config-plugins.toml`（模板见 [config/config-plugins.toml](config/config-plugins.toml)），按 `[weather]`、`[mail]` 等分段隔离，修改后重启生效；可将 `enabled = false` 关闭对应插件：
+
+```toml
+[weather]
+enabled = true
+theme = "light"                # light / dark
+title = "Weather"
+places = ["渝北", "万州"]
+latitudes = [29.72365, 30.81601]
+longitudes = [106.62382, 108.37407]
+weather_cache_minutes = 120
+show_clock = true
+margin = 16
+card_width = 200
+cache_file = "weather-cache.json"
+api_timeout_secs = 30
+
+[mail]
+enabled = true
+theme = "light"                # light / dark
+title = "邮箱验证码"
+hotkey = "alt+r"               # 全局快捷键（显示/隐藏浮窗，留空则不注册）
+hotkey_auto_wait = true        # 通过快捷键呼出浮窗时自动开始「等码」
+poll_interval_secs = 15        # 定时后台轮询间隔（秒）；0 表示仅手动触发
+wait_interval_secs = 3         # 「等码」高频轮询间隔（秒）
+wait_timeout_secs = 120        # 「等码」超时（秒）
+auto_copy = true               # 收到新验证码自动复制到剪贴板
+show_on_code = true            # 收到新验证码自动弹出浮窗
+topmost = true
+margin = 16
+card_width = 280
+custom_patterns = []           # 全局自定义验证码正则（优先取第一个捕获组）
+
+[[mail.accounts]]              # 支持配置多个邮箱账号
+name = "QQ邮箱"
+enabled = true
+imap_host = "imap.qq.com"
+imap_port = 993
+username = "your_qq@qq.com"
+password = "your_imap_auth_code"
+mailbox = "INBOX"
+sender_filter = []             # 可选：发件人关键词过滤
+subject_filter = []            # 可选：主题关键词过滤
+custom_patterns = []           # 可选：账号级自定义验证码正则
+```
+
 - **运行数据**：`app.log`、`config.json`、`weather-cache.json` 等运行期生成文件统一存放在 exe 同目录的 `data/` 子目录下，保持主目录整洁。
 
-### 插件版打包（`build.bat`）
+### 插件版打包（`build_qf.bat`）
 
-运行 `build.bat`（或传参 `build.bat 1|2|9`）可按版本号（读取 `Cargo.toml` 的 `version`）输出压缩包到 `dist/`：
+运行 `build_qf.bat`（或传参 `build_qf.bat 0|1|2|9`）可按版本号（读取 `Cargo.toml` 的 `version`）输出压缩包到 `dist/`：
+- `0`：编译并运行 debug 版
 - `1`：纯净版 → `dist/QuickFile.<version>.win_x64.zip`（`QuickFile.exe` + `config.toml`）
 - `2`：插件版 → `dist/QuickFile.<version>.plugins.win_x64.zip`（`QuickFile.exe` + `config.toml` + `config-plugins.toml`）
-- `9`：同时打包以上两个版本
+- `9`：同时打包以上两个版本并生成 `latest.json`
 
 ### 扩展新插件
 
