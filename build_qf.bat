@@ -7,7 +7,7 @@ if not defined RUSTUP_HOME set "RUSTUP_HOME=D:\rust\.rustup"
 if not defined CARGO_HOME set "CARGO_HOME=D:\rust\.cargo"
 set "PATH=%CARGO_HOME%\bin;%CARGO_HOME%\..\w64devkit\bin;%PATH%"
 
-set "VER=1.0.6"
+set "VER=1.0.7"
 for /f "tokens=3 delims= " %%v in ('findstr /r /c:"^version = " "%~dp0Cargo.toml"') do (
     set "VER=%%~v"
     goto :got_ver
@@ -87,12 +87,12 @@ echo [QuickFile+plugins] Building release binary...
 cargo build --release --features plugins
 if errorlevel 1 exit /b %errorlevel%
 if exist "%~dp0config\config.toml" copy /y "%~dp0config\config.toml" "%~dp0target\release\config.toml" >nul
-if exist "%~dp0config\config-plugins.toml" copy /y "%~dp0config\config-plugins.toml" "%~dp0target\release\config-plugins.toml" >nul
-set "ZIP=%~dp0dist\QuickFile_plugins.%VER%.win_x64.zip"
+if exist "%~dp0config\config-plugins.toml" if not exist "%~dp0target\release\config-plugins.toml" copy /y "%~dp0config\config-plugins.toml" "%~dp0target\release\config-plugins.toml" >nul
+set "ZIP=%~dp0dist\QuickFile.%VER%.plugins.win_x64.zip"
 echo [QuickFile+plugins] Packaging "!ZIP!"...
 powershell -NoProfile -Command "Compress-Archive -Path '%~dp0target\release\QuickFile.exe','%~dp0config\config.toml','%~dp0config\config-plugins.toml' -DestinationPath '!ZIP!' -Force"
 if errorlevel 1 exit /b %errorlevel%
-call :write_manifest plugins "QuickFile_plugins.%VER%.win_x64.zip" "!ZIP!"
+call :write_manifest plugins "QuickFile.%VER%.plugins.win_x64.zip" "!ZIP!"
 exit /b %errorlevel%
 
 :write_manifest

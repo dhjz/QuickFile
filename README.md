@@ -125,7 +125,7 @@ files-cpui/
 
 运行 `build.bat`（或传参 `build.bat 1|2|9`）可按版本号（读取 `Cargo.toml` 的 `version`）输出压缩包到 `dist/`：
 - `1`：纯净版 → `dist/QuickFile.<version>.win_x64.zip`（`QuickFile.exe` + `config.toml`）
-- `2`：插件版 → `dist/QuickFile_plugins.<version>.win_x64.zip`（`QuickFile.exe` + `config.toml` + `config-plugins.toml`）
+- `2`：插件版 → `dist/QuickFile.<version>.plugins.win_x64.zip`（`QuickFile.exe` + `config.toml` + `config-plugins.toml`）
 - `9`：同时打包以上两个版本
 
 ### 扩展新插件
@@ -139,7 +139,7 @@ files-cpui/
 ### 应用内更新
 
 - 在**托盘右键菜单**或**设置面板**点击「检查更新」，仅在手动触发时联网检查。
-- 依据编译特性自动匹配纯净版（`QuickFile.<version>.win_x64.zip`）或插件版（`QuickFile_plugins.<version>.win_x64.zip`），从 GitHub Releases 下载并校验解压后自动覆盖重启（保留 `data/` 下的 `config.json` 与日志）。
+- 依据编译特性自动匹配纯净版（`QuickFile.<version>.win_x64.zip`）或插件版（`QuickFile.<version>.plugins.win_x64.zip`），从 GitHub Releases 下载并校验解压后自动覆盖重启（保留 `data/` 下的 `config.json` 与日志）。
 - 可在「设置 → 更新镜像」或 `config.toml` 的 `update_mirror` 中切换加速镜像（默认 `https://x.199311.xyz/`，备选 `https://proxy.vvvv.ee/`、`https://gh-proxy.org/`、`https://cdn.gh-proxy.org/`，留空则直连 GitHub）。
 
 ### 自动发版操作示例（GitHub Actions）

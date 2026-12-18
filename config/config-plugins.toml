@@ -13,3 +13,37 @@ margin = 16
 card_width = 200
 cache_file = "weather-cache.json"
 api_timeout_secs = 30
+
+[mail]
+enabled = true
+theme = "light"
+title = "邮箱验证码"
+# 全局快捷键（显示/隐藏浮窗，留空则不注册）
+hotkey = "alt+r"
+# 通过快捷键呼出浮窗时自动开始「等码」
+hotkey_auto_wait = true
+# 定时后台轮询间隔（秒）；0 表示不定时轮询，仅在触发「等码」或「立即查码」时拉取
+poll_interval_secs = 15
+# 点击「等码」后的高频轮询间隔与超时（秒）
+wait_interval_secs = 3
+wait_timeout_secs = 120
+auto_copy = true
+show_on_code = true
+topmost = true
+margin = 16
+card_width = 280
+# 全局自定义验证码正则（优先取第一个捕获组 (...)，无捕获组则取整段匹配）
+custom_patterns = []
+
+# 多邮箱账号数组：可配置多个 [[mail.accounts]]
+[[mail.accounts]]
+name = "QQ邮箱"
+enabled = true
+imap_host = "imap.qq.com"
+imap_port = 993
+username = "your_qq@qq.com"
+password = "your_imap_auth_code"
+mailbox = "INBOX"
+sender_filter = []
+subject_filter = []
+custom_patterns = []

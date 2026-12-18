@@ -97,7 +97,7 @@ jobs:
 
           Write-Host "Building QuickFile (plugins)..."
           cargo build --release --features plugins
-          $plgZip = "dist/QuickFile_plugins.$ver.win_x64.zip"
+          $plgZip = "dist/QuickFile.$ver.plugins.win_x64.zip"
           Compress-Archive -Path "target/release/QuickFile.exe","config/config.toml","config/config-plugins.toml" -DestinationPath $plgZip -Force
 
           $manifest = [ordered]@{
@@ -110,8 +110,8 @@ jobs:
                 size = [int64](Get-Item $stdZip).Length
               }
               plugins = [ordered]@{
-                name = "QuickFile_plugins.$ver.win_x64.zip"
-                url = "https://github.com/$repo/releases/latest/download/QuickFile_plugins.$ver.win_x64.zip"
+                name = "QuickFile.$ver.plugins.win_x64.zip"
+                url = "https://github.com/$repo/releases/latest/download/QuickFile.$ver.plugins.win_x64.zip"
                 size = [int64](Get-Item $plgZip).Length
               }
             }

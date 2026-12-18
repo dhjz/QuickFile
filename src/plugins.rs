@@ -4,6 +4,10 @@
 #[path = "../plugins/weather/mod.rs"]
 mod weather;
 
+#[cfg(all(windows, feature = "plugin-mail"))]
+#[path = "../plugins/mail/mod.rs"]
+mod mail;
+
 pub struct PluginEntry {
     pub label: &'static str,
     pub toggle: Box<dyn Fn() + Send + Sync>,
@@ -15,6 +19,10 @@ pub fn start_all() -> Vec<PluginEntry> {
     let mut list = Vec::new();
     #[cfg(all(windows, feature = "plugin-weather"))]
     if let Some(p) = weather::start() {
+        list.push(p);
+    }
+    #[cfg(all(windows, feature = "plugin-mail"))]
+    if let Some(p) = mail::start() {
         list.push(p);
     }
     list
