@@ -37,6 +37,8 @@ pub struct Settings {
     pub window_pos: Option<(f32, f32)>,
     /// 主窗口内容区尺寸（逻辑像素），拖动边缘改过大小后记住。
     pub window_size: Option<(f32, f32)>,
+    /// 启动时是否显示主窗口（默认 false，静默启动到托盘）。
+    pub show_on_startup: bool,
     /// 上次退出/隐藏时主窗口是否可见。单例恢复时用它决定显示还是继续隐藏。
     pub window_visible: bool,
     /// 文件显示模式（list / icons），界面切换后记住，下次打开沿用。
@@ -75,6 +77,7 @@ impl Default for Settings {
             folders: Vec::new(),
             window_pos: None,
             window_size: None,
+            show_on_startup: false,
             window_visible: false,
             view_mode: String::new(),
             theme: String::new(),

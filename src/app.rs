@@ -2673,6 +2673,11 @@ impl FilesApp {
                         });
                     }
                 });
+                ui.field("启动显示").children(|ui| {
+                    if ui.checkbox(&mut self.settings.show_on_startup, "启动时显示主窗口").changed() {
+                        self.persist();
+                    }
+                });
                 ui.field("悬浮球").children(|ui| {
                     if ui.checkbox(&mut self.settings.ball_enabled, "开启悬浮圆形按钮").changed() {
                         self.persist();
@@ -3146,9 +3151,10 @@ impl App for FilesApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
         if !self.opened {
             self.opened = true;
-            log::info("打开主窗口");
-            app.open_window(main_window(), self.window_options());
-            self.settings.window_visible = true;
+            log::info(if self.settings.show_on_startup { "打开主窗口" } else { "静默启动，主窗口隐藏" });
+            let visible = self.settings.show_on_startup;
+            app.open_window(main_window(), self.window_options().visible(visible));
+            self.settings.window_visible = visible;
             self.plugins = crate::plugins::start_all();
             #[cfg(windows)]
             {

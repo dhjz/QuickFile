@@ -1432,9 +1432,8 @@ pub fn find_window_by_title(title: &str) -> HWND {
         if pid != ctx.pid { return 1; }
         let cls = class_name_of(hwnd);
         let text = window_text_of(hwnd);
-        // 排除托盘消息窗和不可见窗口。
+        // 排除托盘消息窗；保留不可见窗口，静默启动时主窗口尚未显示。
         if cls == ctx.tray_class || text.is_empty() { return 1; }
-        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) } == 0 { return 1; }
         ctx.any.push(hwnd);
         if !ctx.target.is_empty() && norm(&text).contains(&ctx.target) {
             ctx.exact.push(hwnd);
@@ -1478,9 +1477,11 @@ pub fn apply_layer(hwnd: HWND, opacity: f32, bottom: bool) {
         }
         SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
         if !was_tool {
-            // 隐藏并重新显示一次（不抢焦点），通知任务栏立即移除按钮。
-            ShowWindow(hwnd, SW_HIDE);
-            ShowWindow(hwnd, SW_SHOWNA);
+            // 隐藏并重新显示一次（不抢焦点），通知任务栏立即移除按钮；已隐藏时不要显示出来。
+            if windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) != 0 {
+                ShowWindow(hwnd, SW_HIDE);
+                ShowWindow(hwnd, SW_SHOWNA);
+            }
             SetWindowPos(
                 hwnd, std::ptr::null_mut(), 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
