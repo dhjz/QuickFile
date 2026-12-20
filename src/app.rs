@@ -148,6 +148,7 @@ pub(crate) enum TrayClick {
     ToggleAutoStart,
     Settings,
     Refresh,
+    OpenProgramDir,
     CheckUpdate,
     Plugin(usize),
     Quit,
@@ -3298,6 +3299,13 @@ impl App for FilesApp {
                             app.focus_window(main_window());
                         }
                         TrayClick::Refresh => self.rebuild_lists(),
+                        TrayClick::OpenProgramDir => {
+                            #[cfg(windows)]
+                            {
+                                let ok = win::open_program_dir();
+                                self.set_status(if ok { "已打开程序所在目录" } else { "打开程序所在目录失败" });
+                            }
+                        }
                         TrayClick::CheckUpdate => {
                             if !app.is_window_visible(main_window()) {
                                 app.show_window(main_window());

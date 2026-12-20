@@ -132,6 +132,8 @@ const HOTKEY_MONITOR_DESKTOP_ID: i32 = 3;
 static BALL_ENABLED: AtomicBool = AtomicBool::new(true);
 /// 是否固定悬浮球位置：固定后禁用拖动，只响应点击。
 static BALL_PINNED: AtomicBool = AtomicBool::new(false);
+/// 是否因前台全屏（独占全屏 / 无边框全屏，含浏览器 F11）而临时隐藏悬浮球。
+static BALL_FULLSCREEN_HIDDEN: AtomicBool = AtomicBool::new(false);
 const CLASS: &[u16] = &[
     'F' as u16, 'i' as u16, 'l' as u16, 'e' as u16, 's' as u16, 'C' as u16, 'p' as u16,
     'u' as u16, 'i' as u16, 'N' as u16, 'a' as u16, 't' as u16, 'i' as u16, 'v' as u16, 'e' as u16, 0,
@@ -222,7 +224,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() { return; }
     let items: &[(u32, &str)] = &[
-        (1, "显示/隐藏窗口"), (2, "设置"), (3, "刷新文件"),
+        (1, "显示/隐藏窗口"), (2, "设置"), (3, "刷新文件"), (9, "打开程序所在目录"),
     ];
     for (id, label) in items {
         let mut text: Vec<u16> = label.encode_utf16().collect();
@@ -279,6 +281,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         6 => Some(TrayClick::CheckUpdate),
         7 => Some(TrayClick::ToggleAutoStart),
         8 => Some(TrayClick::ToggleBallPinned),
+        9 => Some(TrayClick::OpenProgramDir),
         n if n >= 100 => Some(TrayClick::Plugin((n - 100) as usize)),
         _ => None,
     };
@@ -458,6 +461,14 @@ pub fn open_powershell(dir: &str) -> bool {
         ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), app.as_ptr(), std::ptr::null(), cwd.as_ptr(), SW_SHOWNORMAL);
     });
     true
+}
+
+/// 在资源管理器中打开当前程序所在目录。
+pub fn open_program_dir() -> bool {
+    let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) else {
+        return false;
+    };
+    shell_open(&dir.to_string_lossy())
 }
 
 /// 打开文件所在目录并选中（资源管理器风格）。同样异步，避免卡 UI。
@@ -1870,6 +1881,71 @@ fn default_ball_pos(size: i32) -> (i32, i32) {
     clamp_ball_pos(work.right - size - margin, work.bottom - size - margin, size)
 }
 
+fn is_desktop_or_taskbar_class(name: &str) -> bool {
+    matches!(
+        name,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
+fn window_covers_monitor(win: RECT, mon: RECT) -> bool {
+    win.left <= mon.left
+        && win.top <= mon.top
+        && win.right >= mon.right
+        && win.bottom >= mon.bottom
+}
+
+/// 判断前台是否存在全屏窗口：独占全屏用 `SHQueryUserNotificationState`，
+/// 无边框全屏（含浏览器 F11）用前台窗口矩形覆盖 `rcMonitor` 判定。
+unsafe fn is_foreground_fullscreen() -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowRect, IsWindowVisible,
+    };
+
+    unsafe {
+        let mut state = 0;
+        if SHQueryUserNotificationState(&mut state) == S_OK
+            && state == QUNS_RUNNING_D3D_FULL_SCREEN
+        {
+            return true;
+        }
+
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+            return false;
+        }
+
+        let mut class_buf = [0u16; 256];
+        let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        if len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+            if is_desktop_or_taskbar_class(&class_name) {
+                return false;
+            }
+        }
+
+        let mut win_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd, &mut win_rect) == 0 {
+            return false;
+        }
+
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() {
+            return false;
+        }
+        let mut mon_info: MONITORINFO = std::mem::zeroed();
+        mon_info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut mon_info) == 0 {
+            return false;
+        }
+        window_covers_monitor(win_rect, mon_info.rcMonitor)
+    }
+}
+
 unsafe extern "system" fn ball_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, SetCapture};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -1887,6 +1963,33 @@ unsafe extern "system" fn ball_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
         }
         WM_TIMER if wparam == BALL_TIMER_ID => unsafe {
+            if !BALL_ENABLED.load(Ordering::Relaxed) {
+                BALL_FULLSCREEN_HIDDEN.store(false, Ordering::Relaxed);
+                return 0;
+            }
+            let fullscreen = is_foreground_fullscreen();
+            let was_fullscreen = BALL_FULLSCREEN_HIDDEN.swap(fullscreen, Ordering::Relaxed);
+            if fullscreen {
+                if !was_fullscreen {
+                    ShowWindow(hwnd, SW_HIDE);
+                    log::info("检测到全屏窗口，隐藏悬浮球并暂停置顶");
+                }
+                return 0;
+            }
+            if was_fullscreen {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                ShowWindow(hwnd, SW_SHOWNA);
+                log::info("退出全屏，恢复显示悬浮球");
+                return 0;
+            }
             if IsWindowVisible(hwnd) != 0 {
                 SetWindowPos(
                     hwnd,
@@ -1898,6 +2001,7 @@ unsafe extern "system" fn ball_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
             }
+            return 0;
         },
         WM_LBUTTONDOWN => unsafe {
             SetCapture(hwnd);
@@ -2144,6 +2248,7 @@ pub fn sync_floating_ball(
 
     BALL_ENABLED.store(enabled, Ordering::Relaxed);
     if !enabled {
+        BALL_FULLSCREEN_HIDDEN.store(false, Ordering::Relaxed);
         let hwnd = BALL_HWND.load(Ordering::Relaxed) as HWND;
         if !hwnd.is_null() {
             unsafe { ShowWindow(hwnd, SW_HIDE); }
@@ -2168,17 +2273,37 @@ pub fn sync_floating_ball(
     };
 
     render_ball_layered(hwnd, size, color, opacity);
+    let fullscreen = unsafe { is_foreground_fullscreen() };
+    let was_fullscreen = BALL_FULLSCREEN_HIDDEN.swap(fullscreen, Ordering::Relaxed);
+    if fullscreen && !was_fullscreen {
+        log::info("检测到全屏窗口，隐藏悬浮球并暂停置顶");
+    } else if !fullscreen && was_fullscreen {
+        log::info("退出全屏，恢复显示悬浮球");
+    }
     unsafe {
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            x,
-            y,
-            size,
-            size,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-        ShowWindow(hwnd, SW_SHOWNA);
+        if fullscreen {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                size,
+                size,
+                SWP_NOACTIVATE,
+            );
+            ShowWindow(hwnd, SW_HIDE);
+        } else {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                size,
+                size,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            ShowWindow(hwnd, SW_SHOWNA);
+        }
     }
     Some((x, y))
 }
@@ -2347,5 +2472,44 @@ mod tests {
     fn dropfiles_layout() {
         // DROPFILES 头是 20 字节；fWide 在偏移 16（fNC 之后）。
         assert_eq!(std::mem::size_of::<windows_sys::Win32::UI::Shell::DROPFILES>(), 20);
+    }
+
+    #[test]
+    fn fullscreen_monitor_rect_detection() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        // 无边框全屏（含浏览器 F11）正好覆盖显示器。
+        assert!(window_covers_monitor(
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            mon
+        ));
+        // 窗口略微超出显示器边界时仍按覆盖处理。
+        assert!(window_covers_monitor(
+            RECT { left: -8, top: -8, right: 1928, bottom: 1088 },
+            mon
+        ));
+        // 普通最大化给任务栏留空间，不判定为全屏。
+        assert!(!window_covers_monitor(
+            RECT { left: 0, top: 0, right: 1920, bottom: 1040 },
+            mon
+        ));
+        // 副屏坐标独立比较。
+        let mon2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        assert!(window_covers_monitor(
+            RECT { left: 1920, top: 0, right: 3840, bottom: 1080 },
+            mon2
+        ));
+        assert!(!window_covers_monitor(
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            mon2
+        ));
+    }
+
+    #[test]
+    fn desktop_and_taskbar_classes_are_excluded() {
+        for name in ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+            assert!(is_desktop_or_taskbar_class(name));
+        }
+        assert!(!is_desktop_or_taskbar_class("Chrome_WidgetWin_1"));
+        assert!(!is_desktop_or_taskbar_class("UnityWndClass"));
     }
 }
