@@ -471,8 +471,13 @@ impl FilesApp {
 
     fn window_options(&self) -> Options {
         let dark = self.is_dark();
+        let (width, height) = self
+            .settings
+            .window_size
+            .map(|(w, h)| (w.max(self.cfg.min_width), h.max(self.cfg.min_height)))
+            .unwrap_or((self.cfg.width, self.cfg.height));
         let mut options = Options::new(&self.cfg.title)
-            .size(self.cfg.width, self.cfg.height)
+            .size(width, height)
             .min_size(self.cfg.min_width, self.cfg.min_height)
             .decorations(false)
             .always_on_top(self.cfg.topmost())
@@ -3019,9 +3024,13 @@ impl App for FilesApp {
             self.quick_window_ui(ui);
             return;
         }
-        // 位置记忆：每帧记，关闭时 persist() 落盘。
+        // 位置与尺寸记忆：每帧记，关闭时 persist() 落盘。最小化时尺寸可能为 0，忽略。
         if let Some(pos) = ui.window_position() {
             self.settings.window_pos = Some(pos);
+        }
+        let (win_w, win_h) = ui.window_size();
+        if win_w.is_finite() && win_h.is_finite() && win_w > 0.0 && win_h > 0.0 {
+            self.settings.window_size = Some((win_w, win_h));
         }
 
         // Ctrl+C / Ctrl+Shift+C：和资源管理器一致（Ctrl+C 复制文件本身，Ctrl+Shift+C 复制路径）。

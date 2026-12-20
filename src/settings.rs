@@ -35,6 +35,8 @@ impl Default for Folder {
 pub struct Settings {
     pub folders: Vec<Folder>,
     pub window_pos: Option<(f32, f32)>,
+    /// 主窗口内容区尺寸（逻辑像素），拖动边缘改过大小后记住。
+    pub window_size: Option<(f32, f32)>,
     /// 上次退出/隐藏时主窗口是否可见。单例恢复时用它决定显示还是继续隐藏。
     pub window_visible: bool,
     /// 文件显示模式（list / icons），界面切换后记住，下次打开沿用。
@@ -70,6 +72,7 @@ impl Default for Settings {
         Self {
             folders: Vec::new(),
             window_pos: None,
+            window_size: None,
             window_visible: false,
             view_mode: String::new(),
             theme: String::new(),
@@ -113,6 +116,11 @@ impl Settings {
         }
         if !matches!(s.view_mode.as_str(), "list" | "icons") {
             s.view_mode = "list".into();
+        }
+        if let Some((w, h)) = s.window_size {
+            if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+                s.window_size = None;
+            }
         }
         if !s.ball_diameter.is_finite() || s.ball_diameter <= 0.0 {
             s.ball_diameter = 30.0;
