@@ -144,6 +144,7 @@ pub(crate) enum TrayClick {
     Double,
     Toggle,
     ToggleBall,
+    ToggleAutoStart,
     Settings,
     Refresh,
     CheckUpdate,
@@ -3238,6 +3239,21 @@ impl App for FilesApp {
                             self.settings.ball_enabled = !self.settings.ball_enabled;
                             self.persist();
                             self.sync_ball();
+                        }
+                        TrayClick::ToggleAutoStart => {
+                            #[cfg(windows)]
+                            {
+                                let target = !win::is_auto_start_enabled();
+                                let ok = win::set_auto_start(target);
+                                self.auto_start = win::is_auto_start_enabled();
+                                self.set_status(if !ok {
+                                    "开机自启设置失败"
+                                } else if self.auto_start {
+                                    "已开启开机自启"
+                                } else {
+                                    "已关闭开机自启"
+                                });
+                            }
                         }
                         TrayClick::Settings => {
                             self.show_settings = true;

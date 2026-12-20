@@ -231,6 +231,10 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let mut ball_text: Vec<u16> = "显示悬浮球".encode_utf16().collect();
     ball_text.push(0);
     unsafe { AppendMenuW(menu, MF_STRING | ball_flag, 5, ball_text.as_ptr()); }
+    let auto_flag = if is_auto_start_enabled() { MF_CHECKED } else { MF_UNCHECKED };
+    let mut auto_text: Vec<u16> = "开机自启".encode_utf16().collect();
+    auto_text.push(0);
+    unsafe { AppendMenuW(menu, MF_STRING | auto_flag, 7, auto_text.as_ptr()); }
     if let Some(plugins) = PLUGIN_MENU_LABELS.get() {
         if !plugins.is_empty() {
             unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()); }
@@ -267,6 +271,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         4 => Some(TrayClick::Quit),
         5 => Some(TrayClick::ToggleBall),
         6 => Some(TrayClick::CheckUpdate),
+        7 => Some(TrayClick::ToggleAutoStart),
         n if n >= 100 => Some(TrayClick::Plugin((n - 100) as usize)),
         _ => None,
     };
