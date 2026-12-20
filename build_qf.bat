@@ -7,7 +7,7 @@ if not defined RUSTUP_HOME set "RUSTUP_HOME=D:\rust\.rustup"
 if not defined CARGO_HOME set "CARGO_HOME=D:\rust\.cargo"
 set "PATH=%CARGO_HOME%\bin;%CARGO_HOME%\..\w64devkit\bin;%PATH%"
 
-set "VER=1.1.1"
+set "VER=1.1.2"
 for /f "tokens=3 delims= " %%v in ('findstr /r /c:"^version = " "%~dp0Cargo.toml"') do (
     set "VER=%%~v"
     goto :got_ver

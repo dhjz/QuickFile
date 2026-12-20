@@ -362,6 +362,16 @@ mod tests {
         assert!(s.ball_pos.is_none());
         assert!(!s.ball_pinned);
 
+        let s: Settings = serde_json::from_str(
+            r#"{"ball_pos":[123,456],"ball_pinned":true}"#,
+        )
+        .unwrap();
+        assert_eq!(s.ball_pos, Some((123, 456)));
+        assert!(s.ball_pinned);
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.ball_pos, Some((123, 456)));
+        assert!(back.ball_pinned);
+
         assert_eq!(parse_hex_color("#3b82f6"), Some((0x3b, 0x82, 0xf6)));
         assert_eq!(parse_hex_color("FF00AA"), Some((0xff, 0x00, 0xaa)));
         assert_eq!(parse_hex_color("bad"), None);

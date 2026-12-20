@@ -2842,10 +2842,12 @@ impl FilesApp {
                 self.settings.ball_opacity,
                 self.settings.ball_pos,
             );
-            if self.settings.ball_enabled && self.settings.ball_pos.is_none() {
+            if self.settings.ball_enabled {
                 if let Some(p) = pos {
-                    self.settings.ball_pos = Some(p);
-                    self.persist();
+                    if self.settings.ball_pos != Some(p) {
+                        self.settings.ball_pos = Some(p);
+                        self.persist();
+                    }
                 }
             }
             self.ball_synced = true;
@@ -3254,6 +3256,10 @@ impl App for FilesApp {
                         }
                         TrayClick::ToggleBallPinned => {
                             self.settings.ball_pinned = !self.settings.ball_pinned;
+                            #[cfg(windows)]
+                            if let Some(p) = win::floating_ball_pos() {
+                                self.settings.ball_pos = Some(p);
+                            }
                             self.persist();
                             #[cfg(windows)]
                             win::set_ball_pinned(self.settings.ball_pinned);
@@ -3310,6 +3316,10 @@ impl App for FilesApp {
                         TrayClick::Quit => {
                             for p in self.plugins.drain(..) {
                                 (p.stop)();
+                            }
+                            #[cfg(windows)]
+                            if let Some(p) = win::floating_ball_pos() {
+                                self.settings.ball_pos = Some(p);
                             }
                             self.persist();
                             app.quit();

@@ -369,6 +369,19 @@ pub fn set_ball_pinned(pinned: bool) {
     BALL_PINNED.store(pinned, Ordering::Relaxed);
 }
 
+/// 读取悬浮球当前所在的屏幕坐标（物理像素），窗口尚未创建时返回 None。
+pub fn floating_ball_pos() -> Option<(i32, i32)> {
+    let hwnd = BALL_HWND.load(Ordering::Relaxed) as HWND;
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return None;
+    }
+    Some((rect.left, rect.top))
+}
+
 fn install_tray(hwnd: HWND) {
     use windows_sys::Win32::UI::WindowsAndMessaging::IDI_APPLICATION;
     unsafe {
