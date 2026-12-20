@@ -73,6 +73,16 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run
   └─ QuickFile = "<exe 完整路径>"
 ```
 
+### 配置文件字段变更记录
+
+> 维护约定：每次新增、修改、删除 `config.toml` 或 `config-plugins.toml` 的配置字段时，**必须**在下表追加一条记录，写明日期、配置文件、配置项及默认值/说明；发版前检查本表是否已同步更新。
+>
+> 应用内更新会保留本地已有的 `config.toml` / `config-plugins.toml`，因此旧配置缺失新字段时不会报错，解析器会使用程序内置默认值；此表用于让用户知道新版本新增或调整了哪些字段，便于手动对照补充。
+
+| 日期 | 配置文件 | 变更 | 配置项 | 默认值 / 说明 |
+| ---- | -------- | ---- | ------ | ------------- |
+| 2026-12-20 | `config.toml`、`config-plugins.toml` | 初始基线 | `config.toml`：`title`、`width`、`height`、`min_width`、`min_height`、`opacity`、`z_order`、`resize_edges`、`font_size`、`padding`、`theme`、`view_mode`、`icon_item_width`、`icon_single_line_title`、`show_folder_size`、`hotkey_toggle`、`relaunch`、`auto_refresh`、`show_hidden`、`system_icons`、`notepadpp`、`bandizip`、`update_mirror`、`[[menu]]`（`label`、`command`）；`config-plugins.toml`：`[weather]`：`enabled`、`theme`、`title`、`places`、`latitudes`、`longitudes`、`weather_cache_minutes`、`show_clock`、`margin`、`card_width`、`cache_file`、`api_timeout_secs`；`[mail]`：`enabled`、`theme`、`title`、`hotkey`、`hotkey_auto_wait`、`poll_interval_secs`、`wait_interval_secs`、`wait_timeout_secs`、`auto_copy`、`show_on_code`、`topmost`、`margin`、`card_width`、`custom_patterns`；`[[mail.accounts]]`：`name`、`enabled`、`imap_host`、`imap_port`、`username`、`password`、`mailbox`、`sender_filter`、`subject_filter`、`custom_patterns` | 当前全部字段以 [config/config.toml](config/config.toml) 与 [config/config-plugins.toml](config/config-plugins.toml) 模板为准；缺失字段回退程序内置默认值 |
+
 ## 自己编译
 
 需要 Rust 1.89+。
