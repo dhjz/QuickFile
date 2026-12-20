@@ -1641,7 +1641,7 @@ impl FilesApp {
                         if !info.notes.trim().is_empty() {
                             ui.text(info.notes.trim()).text_sm();
                         }
-                        ui.text("点击「立即更新」后将下载并覆盖程序与默认配置，完成后自动重启。")
+                        ui.text("点击「立即更新」后将下载并覆盖程序文件（保留本地 config.toml 与 config-plugins.toml），完成后自动重启。")
                             .text_sm()
                             .muted();
                         ui.row().gap(8).children(|ui| {

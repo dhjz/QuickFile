@@ -457,6 +457,25 @@ pub fn extract_zip(data: &[u8], dest_dir: &Path) -> Result<Vec<PathBuf>, String>
     Ok(extracted)
 }
 
+/// 本地已存在的用户配置不应被更新包里的默认模板覆盖。
+/// 直接从 staging 移除对应模板：本地缺失时会照常写入新默认配置，本地已有则保留。
+fn preserve_local_configs(staging_dir: &Path, target_dir: &Path) -> Result<Vec<&'static str>, String> {
+    const PRESERVED: &[&str] = &["config.toml", "config-plugins.toml"];
+    let mut kept = Vec::new();
+    for name in PRESERVED {
+        if !target_dir.join(name).is_file() {
+            continue;
+        }
+        let staged = staging_dir.join(name);
+        if staged.exists() {
+            fs::remove_file(&staged)
+                .map_err(|e| format!("保留本地配置 {name} 失败：{e}"))?;
+            kept.push(*name);
+        }
+    }
+    Ok(kept)
+}
+
 #[cfg(windows)]
 pub fn launch_apply_and_restart(staging_dir: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
@@ -465,6 +484,10 @@ pub fn launch_apply_and_restart(staging_dir: &Path) -> Result<(), String> {
     let current_exe =
         std::env::current_exe().map_err(|e| format!("获取当前程序路径失败：{e}"))?;
     let target_dir = exe_dir();
+    let kept = preserve_local_configs(staging_dir, &target_dir)?;
+    if !kept.is_empty() {
+        log::info(format!("[updater] 保留本地配置：{}", kept.join(", ")));
+    }
     let data = data_dir();
     let zip_path = data.join("update_download.zip");
     let script_path = data.join("apply_update.ps1");
@@ -639,6 +662,46 @@ mod tests {
 
         let bad_zip = build_test_zip(&[("../evil.exe", b"bad", false)]);
         assert!(extract_zip(&bad_zip, &temp).is_err());
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn preserve_local_configs_keeps_existing_and_installs_missing() {
+        let temp = std::env::temp_dir().join(format!("qf_preserve_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        let staging = temp.join("staging");
+        let target = temp.join("target");
+        fs::create_dir_all(&staging).unwrap();
+        fs::create_dir_all(&target).unwrap();
+
+        fs::write(staging.join("QuickFile.exe"), b"new exe").unwrap();
+        fs::write(staging.join("config.toml"), b"new template").unwrap();
+        fs::write(staging.join("config-plugins.toml"), b"new plugin template").unwrap();
+        fs::write(target.join("config.toml"), b"local config").unwrap();
+        fs::write(target.join("config-plugins.toml"), b"local plugin config").unwrap();
+
+        let kept = preserve_local_configs(&staging, &target).unwrap();
+        assert_eq!(kept, vec!["config.toml", "config-plugins.toml"]);
+        assert!(!staging.join("config.toml").exists());
+        assert!(!staging.join("config-plugins.toml").exists());
+        assert!(staging.join("QuickFile.exe").exists());
+        assert_eq!(fs::read(target.join("config.toml")).unwrap(), b"local config");
+        assert_eq!(
+            fs::read(target.join("config-plugins.toml")).unwrap(),
+            b"local plugin config"
+        );
+
+        // 本地缺失的配置保留在 staging 中，随更新写入默认模板。
+        fs::remove_file(target.join("config-plugins.toml")).unwrap();
+        fs::write(staging.join("config-plugins.toml"), b"new plugin template").unwrap();
+        let kept = preserve_local_configs(&staging, &target).unwrap();
+        assert!(kept.is_empty());
+        assert!(!staging.join("config.toml").exists());
+        assert_eq!(
+            fs::read(staging.join("config-plugins.toml")).unwrap(),
+            b"new plugin template"
+        );
 
         let _ = fs::remove_dir_all(&temp);
     }
