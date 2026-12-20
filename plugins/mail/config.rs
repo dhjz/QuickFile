@@ -260,7 +260,7 @@ impl MailState {
     pub fn load() -> Self {
         fs::read_to_string(state_path())
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| parse_state_json(&s))
             .unwrap_or_default()
     }
 
@@ -273,6 +273,12 @@ impl MailState {
             let _ = fs::write(path, json);
         }
     }
+}
+
+/// 解析状态 JSON，兼容部分编辑器写入的 UTF-8 BOM。
+fn parse_state_json(text: &str) -> Option<MailState> {
+    let text = text.trim_start_matches('\u{feff}');
+    serde_json::from_str(text).ok()
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -403,6 +409,13 @@ fn parse_str_array(val: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_state_with_bom() {
+        let text = "\u{feff}{\"accounts\":{},\"window_pos\":[100,200]}";
+        let st = parse_state_json(text).expect("should parse state with BOM");
+        assert_eq!(st.window_pos, Some((100, 200)));
+    }
 
     #[test]
     fn parse_mail_and_accounts() {

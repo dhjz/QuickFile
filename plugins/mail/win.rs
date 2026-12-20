@@ -24,7 +24,11 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::core::Interface;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, MonitorFromRect,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -70,6 +74,7 @@ thread_local! {
 }
 
 static CURSOR_HAND: AtomicBool = AtomicBool::new(false);
+static PRESENT_WARNED: AtomicBool = AtomicBool::new(false);
 
 pub struct MailController {
     msg_hwnd: usize,
@@ -221,20 +226,36 @@ impl DcompSurface {
             || snap.height != self.h
             || snap.pixels.len() != (self.w * self.h) as usize
         {
+            if !PRESENT_WARNED.swap(true, Ordering::Relaxed) {
+                log::warn(format!(
+                    "[mail] present 尺寸不匹配：snapshot={}x{} swapchain={}x{}",
+                    snap.width, snap.height, self.w, self.h
+                ));
+            }
             return;
         }
         unsafe {
-            if let Ok(back) = self.swap_chain.GetBuffer::<ID3D11Texture2D>(0) {
-                self.ctx.UpdateSubresource(
-                    &back,
-                    0,
-                    None,
-                    snap.pixels.as_ptr() as *const _,
-                    self.w * 4,
-                    0,
-                );
+            match self.swap_chain.GetBuffer::<ID3D11Texture2D>(0) {
+                Ok(back) => {
+                    self.ctx.UpdateSubresource(
+                        &back,
+                        0,
+                        None,
+                        snap.pixels.as_ptr() as *const _,
+                        self.w * 4,
+                        0,
+                    );
+                }
+                Err(e) => {
+                    if !PRESENT_WARNED.swap(true, Ordering::Relaxed) {
+                        log::warn(format!("[mail] GetBuffer 失败：{e}"));
+                    }
+                }
             }
-            let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
+            let hr = self.swap_chain.Present(0, DXGI_PRESENT(0));
+            if hr.0 < 0 && !PRESENT_WARNED.swap(true, Ordering::Relaxed) {
+                log::warn(format!("[mail] Present 失败：0x{:08X}", hr.0));
+            }
         }
     }
 }
@@ -286,6 +307,67 @@ unsafe extern "system" fn card_wndproc(
     }
 }
 
+fn monitor_work_area(hmon: windows_sys::Win32::Graphics::Gdi::HMONITOR) -> Option<RECT> {
+    if hmon.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut info) != 0 {
+            Some(info.rcWork)
+        } else {
+            None
+        }
+    }
+}
+
+/// 获取包含（或最接近）指定窗口矩形的显示器工作区。
+fn work_area_for_rect(x: i32, y: i32, w: i32, h: i32) -> Option<RECT> {
+    let rc = RECT {
+        left: x,
+        top: y,
+        right: x.saturating_add(w),
+        bottom: y.saturating_add(h),
+    };
+    unsafe { monitor_work_area(MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST)) }
+}
+
+fn primary_work_area() -> RECT {
+    let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    monitor_work_area(hmon).unwrap_or_else(|| {
+        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+        RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        }
+    })
+}
+
+/// 将窗口左上角限制在可见工作区内（考虑多显示器负坐标与任务栏）。
+fn clamp_window_pos(x: i32, y: i32, w: i32, h: i32, margin: i32) -> (i32, i32) {
+    let work = work_area_for_rect(x, y, w, h).unwrap_or_else(primary_work_area);
+    let margin = margin.max(0);
+    let min_x = work.left.saturating_add(margin);
+    let min_y = work.top.saturating_add(margin);
+    let max_x = work.right.saturating_sub(margin).saturating_sub(w);
+    let max_y = work.bottom.saturating_sub(margin).saturating_sub(h);
+    let cx = if max_x < min_x {
+        work.left
+    } else {
+        x.clamp(min_x, max_x)
+    };
+    let cy = if max_y < min_y {
+        work.top
+    } else {
+        y.clamp(min_y, max_y)
+    };
+    (cx, cy)
+}
+
 fn run_thread(
     cfg: MailConfig,
     ready: std::sync::mpsc::Sender<Result<usize, String>>,
@@ -330,17 +412,21 @@ fn run_thread(
     let dpi = unsafe { GetDpiForSystem() }.max(96);
     let scale = dpi as f32 / 96.0;
     let (log_w, log_h) = MailApp::card_size(&cfg);
-    let phys_w = (log_w * scale).round() as i32;
-    let phys_h = (log_h * scale).round() as i32;
+    // 与 cpui Offscreen 内部 `(logical * scale) as u32` 的取整方式保持一致，
+    // 否则 125%/175% 等缩放下会出现 1px 高度差，导致 present 永远跳过、浮窗不可见。
+    let phys_w = (log_w * scale) as i32;
+    let phys_h = (log_h * scale) as i32;
 
     let saved_pos = MailState::load().window_pos;
     let (phys_x, phys_y) = if let Some((x, y)) = saved_pos {
+        // 已有坐标按原样使用，不做屏幕范围裁剪，避免手动修改的坐标被判定逻辑覆盖
         (x, y)
     } else {
-        let scr_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-        let scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+        let work = primary_work_area();
         let margin = (cfg.margin * scale).round() as i32;
-        ((scr_w - phys_w - margin).max(0), (scr_h - phys_h - margin - 48).max(0))
+        let x = work.right - phys_w - margin;
+        let y = work.bottom - phys_h - margin - (48.0 * scale).round() as i32;
+        clamp_window_pos(x, y, phys_w, phys_h, margin)
     };
 
     let mut offscreen = match Offscreen::new_transparent(log_w, log_h, scale) {
@@ -428,7 +514,8 @@ fn run_thread(
         match msg.message {
             WM_APP_QUIT => {
                 app.shutdown();
-                save_window_pos(card_hwnd);
+                // 退出时不主动写回位置，避免覆盖运行期间对 mail-state.json 的手动修改；
+                // 拖拽结束后已单独保存位置。
                 unsafe {
                     if hotkey_registered {
                         UnregisterHotKey(msg_hwnd, HOTKEY_MAIL_ID);
