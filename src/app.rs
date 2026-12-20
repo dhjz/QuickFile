@@ -144,6 +144,7 @@ pub(crate) enum TrayClick {
     Double,
     Toggle,
     ToggleBall,
+    ToggleBallPinned,
     ToggleAutoStart,
     Settings,
     Refresh,
@@ -363,6 +364,8 @@ fn run_command(cmdline: &str) {
 impl FilesApp {
     pub fn new(cfg: Config) -> Self {
         let mut settings = Settings::load();
+        #[cfg(windows)]
+        win::set_ball_pinned(settings.ball_pinned);
         // 显示模式 / 主题以 config.json 里记住的为准；config.toml 只提供首次默认值。
         if !matches!(settings.theme.as_str(), "light" | "dark") {
             settings.theme = cfg.theme.clone();
@@ -3248,6 +3251,17 @@ impl App for FilesApp {
                             self.settings.ball_enabled = !self.settings.ball_enabled;
                             self.persist();
                             self.sync_ball();
+                        }
+                        TrayClick::ToggleBallPinned => {
+                            self.settings.ball_pinned = !self.settings.ball_pinned;
+                            self.persist();
+                            #[cfg(windows)]
+                            win::set_ball_pinned(self.settings.ball_pinned);
+                            self.set_status(if self.settings.ball_pinned {
+                                "已固定悬浮球位置，仅可点击"
+                            } else {
+                                "已取消固定悬浮球，可拖动"
+                            });
                         }
                         TrayClick::ToggleAutoStart => {
                             #[cfg(windows)]

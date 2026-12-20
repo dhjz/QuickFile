@@ -130,6 +130,8 @@ const HOTKEY_ID: i32 = 1;
 const HOTKEY_QUICK_ID: i32 = 2;
 const HOTKEY_MONITOR_DESKTOP_ID: i32 = 3;
 static BALL_ENABLED: AtomicBool = AtomicBool::new(true);
+/// 是否固定悬浮球位置：固定后禁用拖动，只响应点击。
+static BALL_PINNED: AtomicBool = AtomicBool::new(false);
 const CLASS: &[u16] = &[
     'F' as u16, 'i' as u16, 'l' as u16, 'e' as u16, 's' as u16, 'C' as u16, 'p' as u16,
     'u' as u16, 'i' as u16, 'N' as u16, 'a' as u16, 't' as u16, 'i' as u16, 'v' as u16, 'e' as u16, 0,
@@ -235,6 +237,10 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let mut auto_text: Vec<u16> = "开机自启".encode_utf16().collect();
     auto_text.push(0);
     unsafe { AppendMenuW(menu, MF_STRING | auto_flag, 7, auto_text.as_ptr()); }
+    let pin_flag = if BALL_PINNED.load(Ordering::Relaxed) { MF_CHECKED } else { MF_UNCHECKED };
+    let mut pin_text: Vec<u16> = "固定悬浮球".encode_utf16().collect();
+    pin_text.push(0);
+    unsafe { AppendMenuW(menu, MF_STRING | pin_flag, 8, pin_text.as_ptr()); }
     if let Some(plugins) = PLUGIN_MENU_LABELS.get() {
         if !plugins.is_empty() {
             unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()); }
@@ -272,6 +278,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         5 => Some(TrayClick::ToggleBall),
         6 => Some(TrayClick::CheckUpdate),
         7 => Some(TrayClick::ToggleAutoStart),
+        8 => Some(TrayClick::ToggleBallPinned),
         n if n >= 100 => Some(TrayClick::Plugin((n - 100) as usize)),
         _ => None,
     };
@@ -355,6 +362,11 @@ fn register_hotkey_id(hwnd: HWND, id: i32, spec: &str) {
     if hk.win { mods |= MOD_WIN; }
     let ok = unsafe { RegisterHotKey(hwnd, id, mods, vk as u32) };
     log::info(format!("全局热键 {}：{}", spec, if ok != 0 { "已注册" } else { "注册失败（可能被占用）" }));
+}
+
+/// 同步悬浮球固定状态，供托盘菜单勾选与悬浮球过程拦截拖动使用。
+pub fn set_ball_pinned(pinned: bool) {
+    BALL_PINNED.store(pinned, Ordering::Relaxed);
 }
 
 fn install_tray(hwnd: HWND) {
@@ -1888,6 +1900,10 @@ unsafe extern "system" fn ball_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             return 0;
         },
         WM_MOUSEMOVE => unsafe {
+            // 固定位置后忽略移动，只保留点击行为。
+            if BALL_PINNED.load(Ordering::Relaxed) {
+                return 0;
+            }
             if GetCapture() == hwnd {
                 let mut cur = POINT { x: 0, y: 0 };
                 if GetCursorPos(&mut cur) != 0 {
@@ -1924,8 +1940,9 @@ unsafe extern "system" fn ball_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             if GetCapture() == hwnd {
                 let _ = ReleaseCapture();
             }
+            let pinned = BALL_PINNED.load(Ordering::Relaxed);
             let was_dragging = BALL_STATE.lock().map(|mut st| {
-                let d = st.dragging;
+                let d = if pinned { false } else { st.dragging };
                 st.dragging = false;
                 d
             }).unwrap_or(false);

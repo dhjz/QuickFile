@@ -57,6 +57,8 @@ pub struct Settings {
     pub ball_opacity: f32,
     /// 悬浮球最后位置（物理屏幕坐标）。
     pub ball_pos: Option<(i32, i32)>,
+    /// 是否固定悬浮球位置（开启后不能拖动，仅可点击）。
+    pub ball_pinned: bool,
     /// 独立快捷窗口全局快捷键（默认 alt+1）。
     pub quick_window_hotkey: String,
     /// 是否接管 Win+D，仅最小化/还原鼠标所在屏幕的窗口。
@@ -83,6 +85,7 @@ impl Default for Settings {
             ball_color: "#3b82f6".into(),
             ball_opacity: 0.4,
             ball_pos: None,
+            ball_pinned: false,
             quick_window_hotkey: "alt+1".into(),
             single_monitor_win_d: false,
             single_monitor_desktop_hotkey: "alt+d".into(),
@@ -357,6 +360,7 @@ mod tests {
         assert!(!s.single_monitor_win_d);
         assert_eq!(s.single_monitor_desktop_hotkey, "alt+d");
         assert!(s.ball_pos.is_none());
+        assert!(!s.ball_pinned);
 
         assert_eq!(parse_hex_color("#3b82f6"), Some((0x3b, 0x82, 0xf6)));
         assert_eq!(parse_hex_color("FF00AA"), Some((0xff, 0x00, 0xaa)));
