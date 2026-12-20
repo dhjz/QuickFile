@@ -22,6 +22,7 @@ pub struct Config {
     pub theme: String,
     pub view_mode: String,
     pub icon_item_width: f32,
+    pub icon_single_line_title: bool,
     pub show_folder_size: bool,
     pub hotkey_toggle: String,
     pub relaunch: String,
@@ -56,6 +57,7 @@ impl Default for Config {
             theme: "light".into(),
             view_mode: "list".into(),
             icon_item_width: 82.0,
+            icon_single_line_title: false,
             show_folder_size: false,
             hotkey_toggle: "alt+q".into(),
             relaunch: "restore".into(),
@@ -123,6 +125,7 @@ impl Config {
              theme = \"{}\"\n\
              view_mode = \"{}\"\n\
              icon_item_width = {}\n\
+             icon_single_line_title = {}\n\
              show_folder_size = {}\n\
              hotkey_toggle = \"{}\"\n\
              relaunch = \"{}\"\n\
@@ -145,6 +148,7 @@ impl Config {
             esc(&self.theme),
             esc(&self.view_mode),
             self.icon_item_width,
+            self.icon_single_line_title,
             self.show_folder_size,
             esc(&self.hotkey_toggle),
             esc(&self.relaunch),
@@ -206,6 +210,7 @@ pub fn parse(text: &str) -> Config {
             "theme" => cfg.theme = value,
             "view_mode" => cfg.view_mode = value,
             "icon_item_width" => cfg.icon_item_width = num(&value, cfg.icon_item_width, 48.0, 200.0),
+            "icon_single_line_title" => cfg.icon_single_line_title = flag(&value, cfg.icon_single_line_title),
             "show_folder_size" => cfg.show_folder_size = flag(&value, cfg.show_folder_size),
             "hotkey_toggle" => cfg.hotkey_toggle = value,
             "relaunch" => cfg.relaunch = value,
@@ -297,6 +302,7 @@ mod tests {
         assert_eq!((cfg.padding, cfg.view_mode.as_str()), (8.0, "list"));
         assert_eq!(cfg.font_size, 13.0);
         assert_eq!(cfg.icon_item_width, 82.0);
+        assert!(!cfg.icon_single_line_title);
         assert!(!cfg.show_folder_size);
         assert!(cfg.resize_edges && cfg.auto_refresh && cfg.show_hidden);
         assert_eq!(cfg.hotkey_toggle, "alt+q");
@@ -337,11 +343,13 @@ mod tests {
         cfg.opacity = 0.85;
         cfg.z_order = "normal".into();
         cfg.show_folder_size = true;
+        cfg.icon_single_line_title = true;
         cfg.update_mirror = "".into();
         let reparsed = parse(&cfg.to_toml());
         assert!((reparsed.opacity - 0.85).abs() < 1e-3);
         assert_eq!(reparsed.z_order, "normal");
         assert!(reparsed.show_folder_size);
+        assert!(reparsed.icon_single_line_title);
         assert_eq!(reparsed.update_mirror, "");
         assert_eq!(reparsed.menu.len(), cfg.menu.len());
     }

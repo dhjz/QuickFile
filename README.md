@@ -48,6 +48,7 @@ padding = 8                # 窗口整体边距 1~24
 theme = "light"            # 外观主题：light / dark
 view_mode = "list"         # 首次默认；之后以 data/config.json 记住的为准
 icon_item_width = 82       # 图标模式 item 宽度 48~200
+icon_single_line_title = false  # 图标模式单行标题（只显示一行，超出省略）
 show_folder_size = false   # 文件夹标题显示总大小
 hotkey_toggle = "alt+q"    # 全局显示/隐藏快捷键
 relaunch = "restore"       # restore / show

@@ -1996,9 +1996,10 @@ impl FilesApp {
                         file_col
                     }).tooltip(&tip);
                 }
-                        // 文件名居中：给定宽度 + 居中对齐 + 最多 2 行，长文件名省略；随字体大小设置实时缩放。
+                        // 文件名居中：给定宽度 + 居中对齐 + 最多 2 行（开启单行标题时为 1 行），长文件名省略；随字体大小设置实时缩放。
+                        let title_lines = if self.cfg.icon_single_line_title { 1 } else { 2 };
                         ui.text(&e.name).text_size(title_px).text_align(Align::Center)
-                            .line_clamp(2).w(Sizing::Fixed(item_width - 6.0)).tooltip(&tip);
+                            .line_clamp(title_lines).w(Sizing::Fixed(item_width - 6.0)).tooltip(&tip);
                     });
                 if resp.hovered() { active = true; }
                 let r = resp.rect();
@@ -2634,6 +2635,9 @@ impl FilesApp {
                 });
                 ui.field("图标宽度").children(|ui| {
                     cfg_changed |= ui.number_input(&mut self.cfg.icon_item_width, 48.0f32..=200.0).w(90).changed();
+                });
+                ui.field("图标模式").children(|ui| {
+                    cfg_changed |= ui.checkbox(&mut self.cfg.icon_single_line_title, "单行标题").changed();
                 });
                 ui.field("文件夹大小").children(|ui| {
                     cfg_changed |= ui.checkbox(&mut self.cfg.show_folder_size, "显示").changed();
