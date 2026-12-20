@@ -21,15 +21,16 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::core::Interface;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
     MonitorFromPoint, MonitorFromRect,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, ReleaseCapture,
@@ -38,7 +39,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetSystemMetrics,
     GetWindowRect, HWND_MESSAGE, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, SC_MOVE, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNA,
+    PostQuitMessage, RegisterClassW, SC_MOVE, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNA,
     SendMessageW, SetCursor, SetTimer, ShowWindow, TranslateMessage, WM_ERASEBKGND, WM_HOTKEY,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETCURSOR, WM_SYSCOMMAND, WM_TIMER, WM_USER,
     WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -127,6 +128,7 @@ struct DcompSurface {
     _dcomp: IDCompositionDevice,
     _target: IDCompositionTarget,
     _visual: IDCompositionVisual,
+    dxgi3: Option<IDXGIDevice3>,
     w: u32,
     h: u32,
 }
@@ -167,6 +169,7 @@ impl DcompSurface {
 
             let dxgi_device: IDXGIDevice =
                 device.cast().map_err(|e| format!("cast IDXGIDevice：{e}"))?;
+            let dxgi3 = dxgi_device.cast::<IDXGIDevice3>().ok();
             let adapter = dxgi_device
                 .GetAdapter()
                 .map_err(|e| format!("GetAdapter：{e}"))?;
@@ -214,9 +217,19 @@ impl DcompSurface {
                 _dcomp: dcomp,
                 _target: target,
                 _visual: visual,
+                dxgi3,
                 w,
                 h,
             })
+        }
+    }
+
+    fn trim_memory(&self) {
+        if let Some(d) = &self.dxgi3 {
+            unsafe { d.Trim() };
+        }
+        unsafe {
+            SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
         }
     }
 
@@ -368,6 +381,155 @@ fn clamp_window_pos(x: i32, y: i32, w: i32, h: i32, margin: i32) -> (i32, i32) {
     (cx, cy)
 }
 
+/// 浮窗相关的渲染资源。只有浮窗真正需要显示时才创建，隐藏/关闭后整体释放，
+/// 后台轮询线程不依赖这些资源。
+struct MailView {
+    card_hwnd: HWND,
+    offscreen: Offscreen,
+    ctx: Context,
+    dcomp: DcompSurface,
+    scale: f32,
+    log_w: f32,
+}
+
+fn create_view(hinst: HMODULE, cfg: &MailConfig) -> Result<MailView, String> {
+    let dpi = unsafe { GetDpiForSystem() }.max(96);
+    let scale = dpi as f32 / 96.0;
+    let (log_w, log_h) = MailApp::card_size(cfg);
+    // 与 cpui Offscreen 内部 `(logical * scale) as u32` 的取整方式保持一致，
+    // 否则 125%/175% 等缩放下会出现 1px 高度差，导致 present 永远跳过、浮窗不可见。
+    let phys_w = (log_w * scale) as i32;
+    let phys_h = (log_h * scale) as i32;
+
+    let saved_pos = MailState::load().window_pos;
+    let (phys_x, phys_y) = if let Some((x, y)) = saved_pos {
+        // 已有坐标按原样使用，不做屏幕范围裁剪，避免手动修改的坐标被判定逻辑覆盖
+        (x, y)
+    } else {
+        let work = primary_work_area();
+        let margin = (cfg.margin * scale).round() as i32;
+        let x = work.right - phys_w - margin;
+        let y = work.bottom - phys_h - margin - (48.0 * scale).round() as i32;
+        clamp_window_pos(x, y, phys_w, phys_h, margin)
+    };
+
+    let offscreen = Offscreen::new_transparent(log_w, log_h, scale)
+        .map_err(|e| format!("Offscreen 创建失败：{e}"))?;
+    let theme = if cfg.theme.eq_ignore_ascii_case("dark") {
+        Theme::dark()
+    } else {
+        Theme::light()
+    };
+    let ctx = Context::new(theme);
+
+    let card_hwnd = unsafe {
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(card_wndproc),
+            hInstance: hinst,
+            lpszClassName: CARD_CLASS.as_ptr(),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hIcon: std::ptr::null_mut(),
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+        };
+        RegisterClassW(&wc);
+        let mut ex_style = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW;
+        if cfg.topmost {
+            ex_style |= WS_EX_TOPMOST;
+        }
+        CreateWindowExW(
+            ex_style,
+            CARD_CLASS.as_ptr(),
+            CARD_TITLE.as_ptr(),
+            WS_POPUP,
+            phys_x,
+            phys_y,
+            phys_w,
+            phys_h,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        )
+    };
+    if card_hwnd.is_null() {
+        return Err("浮窗创建失败".into());
+    }
+
+    let dcomp = match DcompSurface::new(card_hwnd, phys_w as u32, phys_h as u32) {
+        Ok(d) => d,
+        Err(e) => {
+            unsafe { DestroyWindow(card_hwnd) };
+            return Err(e);
+        }
+    };
+
+    Ok(MailView {
+        card_hwnd,
+        offscreen,
+        ctx,
+        dcomp,
+        scale,
+        log_w,
+    })
+}
+
+fn show_view(
+    view: &mut Option<MailView>,
+    visible: &mut bool,
+    cfg: &MailConfig,
+    app: &mut MailApp,
+    hinst: HMODULE,
+    msg_hwnd: HWND,
+    trigger_wait: bool,
+) {
+    if *visible {
+        return;
+    }
+    if view.is_none() {
+        match create_view(hinst, cfg) {
+            Ok(v) => *view = Some(v),
+            Err(e) => {
+                log::error(format!("[mail] 浮窗创建失败：{e}"));
+                return;
+            }
+        }
+    }
+    if trigger_wait && cfg.hotkey_auto_wait {
+        app.trigger_wait_from_hotkey();
+    }
+    if let Some(v) = view.as_mut() {
+        let out = v.ctx.frame(&mut v.offscreen, app);
+        if out.drawn {
+            v.dcomp.present(&v.offscreen);
+        }
+        unsafe {
+            ShowWindow(v.card_hwnd, SW_SHOWNA);
+            SetTimer(msg_hwnd, TIMER_TICK, 500, None);
+        }
+        *visible = true;
+    }
+}
+
+fn hide_view(view: &mut Option<MailView>, visible: &mut bool, msg_hwnd: HWND) {
+    *visible = false;
+    unsafe { KillTimer(msg_hwnd, TIMER_TICK) };
+    if let Some(v) = view.take() {
+        let hwnd = v.card_hwnd;
+        // 先释放 D3D11 / DirectComposition / Offscreen 渲染资源，再销毁窗口。
+        v.dcomp.trim_memory();
+        drop(v);
+        unsafe {
+            DestroyWindow(hwnd);
+            // 释放渲染资源后收缩进程工作集，避免已加载的 D3D/驱动页面继续占用内存。
+            SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+}
+
 fn run_thread(
     cfg: MailConfig,
     ready: std::sync::mpsc::Sender<Result<usize, String>>,
@@ -409,106 +571,18 @@ fn run_thread(
     let msg_hwnd_id = msg_hwnd as usize;
     MSG_HWND_TLS.with(|c| *c.borrow_mut() = msg_hwnd_id);
 
-    let dpi = unsafe { GetDpiForSystem() }.max(96);
-    let scale = dpi as f32 / 96.0;
-    let (log_w, log_h) = MailApp::card_size(&cfg);
-    // 与 cpui Offscreen 内部 `(logical * scale) as u32` 的取整方式保持一致，
-    // 否则 125%/175% 等缩放下会出现 1px 高度差，导致 present 永远跳过、浮窗不可见。
-    let phys_w = (log_w * scale) as i32;
-    let phys_h = (log_h * scale) as i32;
-
-    let saved_pos = MailState::load().window_pos;
-    let (phys_x, phys_y) = if let Some((x, y)) = saved_pos {
-        // 已有坐标按原样使用，不做屏幕范围裁剪，避免手动修改的坐标被判定逻辑覆盖
-        (x, y)
-    } else {
-        let work = primary_work_area();
-        let margin = (cfg.margin * scale).round() as i32;
-        let x = work.right - phys_w - margin;
-        let y = work.bottom - phys_h - margin - (48.0 * scale).round() as i32;
-        clamp_window_pos(x, y, phys_w, phys_h, margin)
-    };
-
-    let mut offscreen = match Offscreen::new_transparent(log_w, log_h, scale) {
-        Ok(o) => o,
-        Err(e) => {
-            let msg = format!("Offscreen 创建失败：{e}");
-            let _ = ready.send(Err(msg.clone()));
-            unsafe { DestroyWindow(msg_hwnd) };
-            return Err(msg);
-        }
-    };
-
-    let theme = if cfg.theme.eq_ignore_ascii_case("dark") {
-        Theme::dark()
-    } else {
-        Theme::light()
-    };
-    let mut ctx = Context::new(theme);
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || unsafe {
         PostMessageW(msg_hwnd_id as HWND, WM_APP_WAKE, 0, 0);
     });
     let mut app = MailApp::new(cfg.clone(), wake);
 
-    let card_hwnd = unsafe {
-        let wc = WNDCLASSW {
-            style: 0,
-            lpfnWndProc: Some(card_wndproc),
-            hInstance: hinst,
-            lpszClassName: CARD_CLASS.as_ptr(),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hIcon: std::ptr::null_mut(),
-            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-            hbrBackground: std::ptr::null_mut(),
-            lpszMenuName: std::ptr::null(),
-        };
-        RegisterClassW(&wc);
-        let mut ex_style = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW;
-        if cfg.topmost {
-            ex_style |= WS_EX_TOPMOST;
-        }
-        CreateWindowExW(
-            ex_style,
-            CARD_CLASS.as_ptr(),
-            CARD_TITLE.as_ptr(),
-            WS_POPUP,
-            phys_x,
-            phys_y,
-            phys_w,
-            phys_h,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            hinst,
-            std::ptr::null(),
-        )
-    };
-    if card_hwnd.is_null() {
-        let _ = ready.send(Err("浮窗创建失败".into()));
-        unsafe { DestroyWindow(msg_hwnd) };
-        return Err("浮窗创建失败".into());
-    }
-
-    let dcomp = match DcompSurface::new(card_hwnd, phys_w as u32, phys_h as u32) {
-        Ok(d) => d,
-        Err(e) => {
-            let _ = ready.send(Err(e.clone()));
-            unsafe {
-                DestroyWindow(card_hwnd);
-                DestroyWindow(msg_hwnd);
-            }
-            return Err(e);
-        }
-    };
-
-    let _ = ctx.frame(&mut offscreen, &mut app);
-    dcomp.present(&offscreen);
-
+    // 消息窗口和后台轮询就绪即可返回，浮窗渲染资源延迟到首次显示时再创建。
     let _ = ready.send(Ok(msg_hwnd_id));
     let hotkey_registered = register_mail_hotkey(msg_hwnd, &cfg.hotkey);
-    unsafe { SetTimer(msg_hwnd, TIMER_TICK, 500, None) };
+    log::info("[mail] 后台轮询已启动，浮窗按需创建");
 
     let mut visible = false;
+    let mut view: Option<MailView> = None;
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
         match msg.message {
@@ -516,99 +590,133 @@ fn run_thread(
                 app.shutdown();
                 // 退出时不主动写回位置，避免覆盖运行期间对 mail-state.json 的手动修改；
                 // 拖拽结束后已单独保存位置。
+                if let Some(v) = view.take() {
+                    let hwnd = v.card_hwnd;
+                    drop(v);
+                    unsafe { DestroyWindow(hwnd) };
+                }
                 unsafe {
                     if hotkey_registered {
                         UnregisterHotKey(msg_hwnd, HOTKEY_MAIL_ID);
                     }
                     KillTimer(msg_hwnd, TIMER_TICK);
-                    DestroyWindow(card_hwnd);
                     DestroyWindow(msg_hwnd);
                     PostQuitMessage(0);
                 }
                 break;
             }
             WM_HOTKEY if msg.wParam as i32 == HOTKEY_MAIL_ID => {
-                visible = !visible;
-                unsafe {
-                    ShowWindow(card_hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
-                }
                 if visible {
-                    if cfg.hotkey_auto_wait {
-                        app.trigger_wait_from_hotkey();
-                    }
-                    let out = ctx.frame(&mut offscreen, &mut app);
-                    if out.drawn {
-                        dcomp.present(&offscreen);
-                    }
+                    hide_view(&mut view, &mut visible, msg_hwnd);
+                } else {
+                    show_view(
+                        &mut view,
+                        &mut visible,
+                        &cfg,
+                        &mut app,
+                        hinst,
+                        msg_hwnd,
+                        cfg.hotkey_auto_wait,
+                    );
                 }
             }
             WM_APP_TOGGLE => {
-                visible = !visible;
-                unsafe {
-                    ShowWindow(card_hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
-                }
                 if visible {
-                    let out = ctx.frame(&mut offscreen, &mut app);
-                    if out.drawn {
-                        dcomp.present(&offscreen);
-                    }
+                    hide_view(&mut view, &mut visible, msg_hwnd);
+                } else {
+                    show_view(
+                        &mut view,
+                        &mut visible,
+                        &cfg,
+                        &mut app,
+                        hinst,
+                        msg_hwnd,
+                        false,
+                    );
                 }
             }
             WM_APP_MOUSE => {
-                let px = (msg.lParam as i32 & 0xFFFF) as i16 as f32 / scale;
-                let py = ((msg.lParam as i32 >> 16) & 0xFFFF) as i16 as f32 / scale;
-                ctx.input.pointer = Some((px, py));
-                match msg.wParam {
-                    1 => {
-                        // 顶部标题栏区域（避开右上角关闭按钮）支持直接按住拖拽移动窗口
-                        if py < 44.0 && px < (log_w - 44.0) {
-                            app.drag_requested = true;
-                        } else {
-                            ctx.input.pressed = true;
-                            ctx.input.down = true;
+                let mut start_drag = false;
+                let mut hide_requested = false;
+                if let Some(v) = view.as_mut() {
+                    let px = (msg.lParam as i32 & 0xFFFF) as i16 as f32 / v.scale;
+                    let py = ((msg.lParam as i32 >> 16) & 0xFFFF) as i16 as f32 / v.scale;
+                    v.ctx.input.pointer = Some((px, py));
+                    match msg.wParam {
+                        1 => {
+                            // 顶部标题栏区域（避开右上角关闭按钮）支持直接按住拖拽移动窗口
+                            if py < 44.0 && px < (v.log_w - 44.0) {
+                                app.drag_requested = true;
+                            } else {
+                                v.ctx.input.pressed = true;
+                                v.ctx.input.down = true;
+                            }
                         }
+                        2 => {
+                            v.ctx.input.released = true;
+                            v.ctx.input.down = false;
+                        }
+                        _ => {}
                     }
-                    2 => {
-                        ctx.input.released = true;
-                        ctx.input.down = false;
+                    let out = v.ctx.frame(&mut v.offscreen, &mut app);
+                    update_cursor(out.cursor);
+                    if out.drawn {
+                        v.dcomp.present(&v.offscreen);
                     }
-                    _ => {}
-                }
-                let out = ctx.frame(&mut offscreen, &mut app);
-                update_cursor(out.cursor);
-                if out.drawn {
-                    dcomp.present(&offscreen);
-                }
-                if app.drag_requested {
-                    app.drag_requested = false;
-                    unsafe {
-                        ReleaseCapture();
-                        SendMessageW(card_hwnd, WM_SYSCOMMAND, (SC_MOVE + 2) as WPARAM, 0);
+                    if app.drag_requested {
+                        app.drag_requested = false;
+                        start_drag = true;
                     }
-                    save_window_pos(card_hwnd);
+                    if app.hide_requested {
+                        app.hide_requested = false;
+                        hide_requested = true;
+                    }
                 }
-                if app.hide_requested {
-                    app.hide_requested = false;
-                    visible = false;
-                    unsafe { ShowWindow(card_hwnd, SW_HIDE) };
+                if start_drag {
+                    if let Some(v) = view.as_ref() {
+                        unsafe {
+                            ReleaseCapture();
+                            SendMessageW(v.card_hwnd, WM_SYSCOMMAND, (SC_MOVE + 2) as WPARAM, 0);
+                        }
+                        save_window_pos(v.card_hwnd);
+                    }
+                }
+                if hide_requested {
+                    hide_view(&mut view, &mut visible, msg_hwnd);
                 }
             }
             WM_APP_WAKE | WM_TIMER => {
-                let out = ctx.frame(&mut offscreen, &mut app);
+                // 后台轮询事件在浮窗隐藏时也要消费，才能及时更新状态并响应自动弹出。
+                app.drain_events();
+                let mut just_shown = false;
                 if app.show_requested {
                     app.show_requested = false;
                     if !visible {
-                        visible = true;
-                        unsafe { ShowWindow(card_hwnd, SW_SHOWNA) };
+                        show_view(
+                            &mut view,
+                            &mut visible,
+                            &cfg,
+                            &mut app,
+                            hinst,
+                            msg_hwnd,
+                            false,
+                        );
+                        just_shown = true;
                     }
                 }
                 if app.hide_requested {
                     app.hide_requested = false;
-                    visible = false;
-                    unsafe { ShowWindow(card_hwnd, SW_HIDE) };
+                    if visible {
+                        hide_view(&mut view, &mut visible, msg_hwnd);
+                    }
                 }
-                if visible && out.drawn {
-                    dcomp.present(&offscreen);
+                if visible && !just_shown {
+                    if let Some(v) = view.as_mut() {
+                        let out = v.ctx.frame(&mut v.offscreen, &mut app);
+                        if out.drawn {
+                            v.dcomp.present(&v.offscreen);
+                        }
+                    }
                 }
             }
             _ => unsafe {
