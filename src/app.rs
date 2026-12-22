@@ -46,6 +46,28 @@ fn find_conflicts(paths: &[PathBuf], into: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
+/// 目标目录里的落点：`overwrite` 为 false 且同名已存在时自动加序号。
+fn resolve_dest(src: &PathBuf, into: &PathBuf, overwrite: bool) -> PathBuf {
+    let name = src.file_name().unwrap_or_default();
+    let mut dest = into.join(name);
+    if dest.exists() && !overwrite {
+        let stem = src.file_stem().unwrap_or_default().to_string_lossy();
+        let ext = src.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut i = 2usize;
+        loop {
+            let file_name = if ext.is_empty() {
+                format!("{stem} ({i})")
+            } else {
+                format!("{stem} ({i}).{ext}")
+            };
+            let candidate = into.join(file_name);
+            if !candidate.exists() { dest = candidate; break; }
+            i += 1;
+        }
+    }
+    dest
+}
+
 /// 把外部拖进/粘贴进来的文件/文件夹复制到当前浏览目录；`overwrite` 为 false 时同名自动加序号。
 fn import_dropped(paths: &[PathBuf], into: &PathBuf, overwrite: bool) -> usize {
     let mut n = 0usize;
@@ -55,26 +77,44 @@ fn import_dropped(paths: &[PathBuf], into: &PathBuf, overwrite: bool) -> usize {
         if src.is_dir() && is_same_or_subpath(src, into) {
             continue;
         }
-        let mut dest = into.join(name);
-        if dest.exists() && !overwrite {
-            let stem = src.file_stem().unwrap_or_default().to_string_lossy();
-            let ext = src.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-            let mut i = 2usize;
-            loop {
-                let file_name = if ext.is_empty() {
-                    format!("{stem} ({i})")
-                } else {
-                    format!("{stem} ({i}).{ext}")
-                };
-                let candidate = into.join(file_name);
-                if !candidate.exists() { dest = candidate; break; }
-                i += 1;
-            }
-        }
+        let dest = resolve_dest(src, into, overwrite);
         let result = if src.is_dir() {
             copy_dir(src, &dest)
         } else {
             std::fs::copy(src, &dest).map(|_| ())
+        };
+        if result.is_ok() { n += 1; }
+    }
+    n
+}
+
+/// 把剪切/资源管理器剪切的文件/文件夹移动到当前浏览目录（跨盘时回退为复制后删除源）。
+fn move_dropped(paths: &[PathBuf], into: &PathBuf, overwrite: bool) -> usize {
+    let mut n = 0usize;
+    for src in paths {
+        let name = src.file_name().unwrap_or_default();
+        if name.is_empty() { continue; }
+        if src.is_dir() && is_same_or_subpath(src, into) {
+            continue;
+        }
+        let dest = resolve_dest(src, into, overwrite);
+        if dest == *src { continue; }
+        if dest.exists() {
+            let _ = if dest.is_dir() { std::fs::remove_dir_all(&dest) } else { std::fs::remove_file(&dest) };
+        }
+        let result = match std::fs::rename(src, &dest) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                let copied = if src.is_dir() {
+                    copy_dir(src, &dest)
+                } else {
+                    std::fs::copy(src, &dest).map(|_| ())
+                };
+                match copied {
+                    Ok(()) => if src.is_dir() { std::fs::remove_dir_all(src) } else { std::fs::remove_file(src) },
+                    Err(e) => Err(e),
+                }
+            }
         };
         if result.is_ok() { n += 1; }
     }
@@ -166,6 +206,7 @@ enum MenuAction {
     BandizipCreateZip,
     EditInPaint,
     CopyFiles,
+    CutFiles,
     CopyPath,
     CopyFileName,
     CopyFileNameComma,
@@ -219,6 +260,7 @@ struct PasteConflict {
     paths: Vec<PathBuf>,
     into: PathBuf,
     conflicts: Vec<String>,
+    move_mode: bool,
 }
 
 struct Sha256State {
@@ -684,22 +726,36 @@ impl FilesApp {
         self.pending.push(PendingAction { kind, paths, new_name: String::new() });
     }
 
-    /// 将一批外部文件导入到第 `i` 个文件夹的当前目录；若有同名文件则弹出覆盖/重命名提示。
-    fn start_import(&mut self, i: usize, paths: Vec<PathBuf>) {
+    /// 将一批外部文件导入/移动到第 `i` 个文件夹的当前目录；若有同名文件则弹出覆盖/重命名提示。
+    fn start_import(&mut self, i: usize, paths: Vec<PathBuf>, move_mode: bool) {
         let Some(folder) = self.settings.folders.get(i) else { return };
         let into = PathBuf::from(&folder.current);
         let alias = folder.alias.clone();
         let conflicts = find_conflicts(&paths, &into);
         if conflicts.is_empty() {
-            let n = import_dropped(&paths, &into, false);
+            let n = if move_mode {
+                move_dropped(&paths, &into, false)
+            } else {
+                import_dropped(&paths, &into, false)
+            };
             if n > 0 {
-                self.set_status(format!("已导入 {n} 项到 {alias}"));
+                if move_mode {
+                    self.set_status(format!("已移动 {n} 项到 {alias}"));
+                    #[cfg(windows)]
+                    win::clear_clipboard();
+                } else {
+                    self.set_status(format!("已导入 {n} 项到 {alias}"));
+                }
                 self.refresh_one(i);
             } else {
-                self.set_status("导入失败：目标目录不可写或文件被占用");
+                self.set_status(if move_mode {
+                    "移动失败：目标目录不可写或文件被占用"
+                } else {
+                    "导入失败：目标目录不可写或文件被占用"
+                });
             }
         } else {
-            self.paste_conflict = Some(PasteConflict { folder_idx: i, paths, into, conflicts });
+            self.paste_conflict = Some(PasteConflict { folder_idx: i, paths, into, conflicts, move_mode });
             self.pending_open_conflict = true;
         }
     }
@@ -823,6 +879,13 @@ impl FilesApp {
                         self.set_status("复制文件失败");
                     }
                 }
+                MenuAction::CutFiles => {
+                    if win::cut_files(&action.paths) {
+                        self.set_status(format!("已剪切 {} 个文件（粘贴后移动）", action.paths.len()));
+                    } else {
+                        self.set_status("剪切文件失败");
+                    }
+                }
                 MenuAction::CopyPath => {
                     // CPUI 的剪贴板需要 Ui，只能在 ui() 里 copy_text；转由 pending_text 处理。
                     self.pending_text = Some(action.paths.join("\n"));
@@ -836,10 +899,10 @@ impl FilesApp {
                     self.pending_text = Some(names.join(sep));
                 }
                 MenuAction::Paste => {
-                    let clip = win::clipboard_files();
+                    let (clip, cut) = win::clipboard_files();
                     if !clip.is_empty() {
                         let paths: Vec<PathBuf> = clip.into_iter().map(PathBuf::from).collect();
-                        self.start_import(self.active_folder, paths);
+                        self.start_import(self.active_folder, paths, cut);
                     } else if let Some(folder) = self.settings.folders.get(self.active_folder) {
                         let into = PathBuf::from(&folder.current);
                         let alias = folder.alias.clone();
@@ -1110,7 +1173,7 @@ impl FilesApp {
             if over_staging {
                 self.add_to_staging(&dropped);
             } else {
-                self.start_import(self.active_folder, dropped);
+                self.start_import(self.active_folder, dropped, false);
             }
         }
         // 拖入提示用状态文字，避免和 widget tooltip 抢同一个浮层。
@@ -1472,15 +1535,31 @@ impl FilesApp {
                 ui.close_dialog("paste-conflict");
                 if let Some(c) = self.paste_conflict.take() {
                     if let Some(overwrite) = act {
-                        let n = import_dropped(&c.paths, &c.into, overwrite);
-                        self.set_status(if overwrite {
-                            format!("已覆盖导入 {n} 项")
+                        let n = if c.move_mode {
+                            move_dropped(&c.paths, &c.into, overwrite)
                         } else {
-                            format!("已重命名导入 {n} 项")
-                        });
+                            import_dropped(&c.paths, &c.into, overwrite)
+                        };
+                        if c.move_mode {
+                            self.set_status(if overwrite {
+                                format!("已覆盖移动 {n} 项")
+                            } else {
+                                format!("已重命名移动 {n} 项")
+                            });
+                            if n > 0 {
+                                #[cfg(windows)]
+                                win::clear_clipboard();
+                            }
+                        } else {
+                            self.set_status(if overwrite {
+                                format!("已覆盖导入 {n} 项")
+                            } else {
+                                format!("已重命名导入 {n} 项")
+                            });
+                        }
                         self.refresh_one(c.folder_idx);
                     } else {
-                        self.set_status("已取消导入");
+                        self.set_status(if c.move_mode { "已取消移动" } else { "已取消导入" });
                     }
                 }
             }
@@ -1889,6 +1968,9 @@ impl FilesApp {
                     if ui.menu_item("复制文件 (Ctrl+C)").icon(IconName::Copy).clicked() {
                         picked = Some(MenuAction::CopyFiles);
                     }
+                    if ui.menu_item("剪切文件 (Ctrl+X)").icon(IconName::Scissors).clicked() {
+                        picked = Some(MenuAction::CutFiles);
+                    }
                     if ui.menu_item("复制路径 (Ctrl+Shift+C)").icon(IconName::Clipboard).clicked() {
                         picked = Some(MenuAction::CopyPath);
                     }
@@ -2099,6 +2181,7 @@ impl FilesApp {
                 if first_is_img && ui.menu_item("用画图编辑").icon(IconName::Edit).clicked() { action = Some(MenuAction::EditInPaint); }
                 ui.menu_separator();
                 if ui.menu_item("复制文件 (Ctrl+C)").icon(IconName::Copy).clicked() { action = Some(MenuAction::CopyFiles); }
+                if ui.menu_item("剪切文件 (Ctrl+X)").icon(IconName::Scissors).clicked() { action = Some(MenuAction::CutFiles); }
                 if ui.menu_item("复制路径 (Ctrl+Shift+C)").icon(IconName::Clipboard).clicked() { action = Some(MenuAction::CopyPath); }
                 if ui.menu_item("复制文件名").icon(IconName::Clipboard).clicked() { action = Some(MenuAction::CopyFileName); }
                 if ui.menu_item("复制文件名(逗号)").icon(IconName::Clipboard).clicked() { action = Some(MenuAction::CopyFileNameComma); }
@@ -2563,6 +2646,7 @@ impl FilesApp {
                     if first_is_img && ui.menu_item("用画图编辑").icon(IconName::Edit).clicked() { action = Some(MenuAction::EditInPaint); }
                     ui.menu_separator();
                     if ui.menu_item("复制文件 (Ctrl+C)").icon(IconName::Copy).clicked() { action = Some(MenuAction::CopyFiles); }
+                    if ui.menu_item("剪切文件 (Ctrl+X)").icon(IconName::Scissors).clicked() { action = Some(MenuAction::CutFiles); }
                     if ui.menu_item("复制路径 (Ctrl+Shift+C)").icon(IconName::Clipboard).clicked() { action = Some(MenuAction::CopyPath); }
                     if ui.menu_item("复制文件名").icon(IconName::Clipboard).clicked() { action = Some(MenuAction::CopyFileName); }
                     if ui.menu_item("复制文件名(逗号)").icon(IconName::Clipboard).clicked() { action = Some(MenuAction::CopyFileNameComma); }
@@ -3060,6 +3144,14 @@ impl App for FilesApp {
             } else {
                 let i = self.active_folder;
                 self.queue_action(i, MenuAction::CopyPath, String::new());
+            }
+        }
+        if ui.shortcut_pressed(Shortcut::command('x')) {
+            if self.staging_active {
+                self.queue_staging_action(MenuAction::CutFiles);
+            } else {
+                let i = self.active_folder;
+                self.queue_action(i, MenuAction::CutFiles, String::new());
             }
         }
         if ui.shortcut_pressed(Shortcut::command('a')) {

@@ -23,10 +23,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
     FindFirstChangeNotificationW, FindNextChangeNotification, GetFileAttributesW,
 };
-use windows_sys::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, OleInitialize};
+use windows_sys::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_MOVE, OleInitialize};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    SetClipboardData,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
@@ -509,8 +509,7 @@ pub fn delete_permanently(paths: &[String]) -> bool {
     delete_impl(paths, false)
 }
 
-/// 把文件路径列表写到剪贴板为 CF_HDROP（资源管理器 Ctrl+C 的格式，可以粘贴到别处）。
-pub fn copy_files(paths: &[String]) -> bool {
+fn set_files_clipboard(paths: &[String], cut: bool) -> bool {
     if paths.is_empty() { return false; }
     unsafe {
         // DROPFILES: pFiles(4) + POINT{x,y}(8) + fNC(4) + fWide(4) = 20 字节。
@@ -536,30 +535,83 @@ pub fn copy_files(paths: &[String]) -> bool {
         }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
         GlobalUnlock(h);
+
+        // Preferred DropEffect 告诉资源管理器/本程序这是复制还是剪切（粘贴时移动）。
+        let effect_fmt = RegisterClipboardFormatW(wide("Preferred DropEffect").as_ptr());
+        let effect_h = if effect_fmt != 0 { GlobalAlloc(GMEM_MOVEABLE, 4) } else { std::ptr::null_mut() };
+        if effect_h.is_null() {
+            GlobalFree(h);
+            return false;
+        }
+        let effect_ptr = GlobalLock(effect_h) as *mut u32;
+        if effect_ptr.is_null() {
+            GlobalFree(h);
+            GlobalFree(effect_h);
+            return false;
+        }
+        *effect_ptr = if cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY };
+        GlobalUnlock(effect_h);
+
         if OpenClipboard(std::ptr::null_mut()) == 0 {
             GlobalFree(h);
+            GlobalFree(effect_h);
             return false;
         }
         EmptyClipboard();
-        let ret = SetClipboardData(CF_HDROP as u32, h);
+        let ret_files = SetClipboardData(CF_HDROP as u32, h);
+        let ret_effect = SetClipboardData(effect_fmt, effect_h);
         CloseClipboard();
-        if ret.is_null() {
-            GlobalFree(h);
-            return false;
-        }
-        true
+        if ret_files.is_null() { GlobalFree(h); }
+        if ret_effect.is_null() { GlobalFree(effect_h); }
+        !ret_files.is_null() && !ret_effect.is_null()
     }
 }
 
-/// 从剪贴板读取 CF_HDROP 文件列表（资源管理器 Ctrl+C 后可在面板里 Ctrl+V 粘贴）。
-pub fn clipboard_files() -> Vec<String> {
+/// 把文件路径列表写到剪贴板为 CF_HDROP（资源管理器 Ctrl+C 的格式，可以粘贴到别处）。
+pub fn copy_files(paths: &[String]) -> bool {
+    set_files_clipboard(paths, false)
+}
+
+/// 剪切文件到剪贴板：CF_HDROP + Preferred DropEffect=MOVE。
+pub fn cut_files(paths: &[String]) -> bool {
+    set_files_clipboard(paths, true)
+}
+
+/// 清空剪贴板（剪切粘贴移动完成后与资源管理器一致）。
+pub fn clear_clipboard() {
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) != 0 {
+            EmptyClipboard();
+            CloseClipboard();
+        }
+    }
+}
+
+/// 从剪贴板读取 CF_HDROP 文件列表及是否为剪切（资源管理器 Ctrl+C/X 后可在面板里 Ctrl+V 粘贴）。
+pub fn clipboard_files() -> (Vec<String>, bool) {
     let mut out = Vec::new();
+    let mut cut = false;
     unsafe {
         if IsClipboardFormatAvailable(CF_HDROP as u32) == 0 {
-            return out;
+            return (out, cut);
         }
         if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return out;
+            return (out, cut);
+        }
+        let effect_fmt = RegisterClipboardFormatW(wide("Preferred DropEffect").as_ptr());
+        if effect_fmt != 0 && IsClipboardFormatAvailable(effect_fmt) != 0 {
+            let h = GetClipboardData(effect_fmt);
+            if !h.is_null() {
+                let ptr = GlobalLock(h) as *const u8;
+                let size = windows_sys::Win32::System::Memory::GlobalSize(h);
+                if !ptr.is_null() && size >= 4 {
+                    let effect = u32::from_le_bytes(std::slice::from_raw_parts(ptr, 4).try_into().unwrap_or([0; 4]));
+                    cut = effect & DROPEFFECT_MOVE != 0;
+                }
+                if !ptr.is_null() {
+                    GlobalUnlock(h);
+                }
+            }
         }
         let hdrop = GetClipboardData(CF_HDROP as u32) as HDROP;
         if !hdrop.is_null() {
@@ -576,7 +628,7 @@ pub fn clipboard_files() -> Vec<String> {
         }
         CloseClipboard();
     }
-    out
+    (out, cut)
 }
 
 /// 生成不重名的截图文件名（`截图_YYYYMMDD_HHMMSS.png`，同秒冲突时追加 `_1`、`_2`...）。
