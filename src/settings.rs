@@ -69,6 +69,10 @@ pub struct Settings {
     pub single_monitor_desktop_hotkey: String,
     /// 是否开启系统资源管理器空白处双击返回上一级（默认关闭）。
     pub explorer_blank_double_click_up: bool,
+    /// 历史剪贴板最大记录条数（0 表示关闭不记录，最大 500）。
+    pub clipboard_max_count: usize,
+    /// 历史剪贴板弹窗全局快捷键（默认 alt+v）。
+    pub clipboard_hotkey: String,
 }
 
 impl Default for Settings {
@@ -93,6 +97,8 @@ impl Default for Settings {
             single_monitor_win_d: false,
             single_monitor_desktop_hotkey: "alt+d".into(),
             explorer_blank_double_click_up: false,
+            clipboard_max_count: 0,
+            clipboard_hotkey: "alt+v".into(),
         }
     }
 }
@@ -148,6 +154,10 @@ impl Settings {
             && crate::hotkey::parse_hotkey(&s.single_monitor_desktop_hotkey).is_none()
         {
             s.single_monitor_desktop_hotkey = "alt+d".into();
+        }
+        s.clipboard_max_count = s.clipboard_max_count.min(crate::clipboard::MAX_CLIPBOARD_COUNT);
+        if crate::hotkey::parse_hotkey(&s.clipboard_hotkey).is_none() {
+            s.clipboard_hotkey = "alt+v".into();
         }
         let staging_pruned = s.prune_staging();
         let quick_pruned = s.prune_quick_items();

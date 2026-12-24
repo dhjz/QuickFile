@@ -22,6 +22,9 @@ fn main_window() -> Window { *MAIN.get_or_init(|| Window::MAIN) }
 static QUICK: OnceLock<Window> = OnceLock::new();
 fn quick_window() -> Window { *QUICK.get_or_init(|| Window::named("quick")) }
 const QUICK_TITLE: &str = "QuickFileQuick";
+static CLIPBOARD: OnceLock<Window> = OnceLock::new();
+fn clipboard_window() -> Window { *CLIPBOARD.get_or_init(|| Window::named("clipboard")) }
+const CLIPBOARD_TITLE: &str = "QuickFileClipboard";
 
 /// 判断 `dest_parent` 是否就是 `src` 本身或其子目录（防止把文件夹拖进自身造成无限递归）。
 fn is_same_or_subpath(src: &std::path::Path, dest_parent: &std::path::Path) -> bool {
@@ -367,6 +370,17 @@ pub struct FilesApp {
     quick_win_was_focused: bool,
     quick_win_hover: Option<usize>,
     quick_win_styled: bool,
+    /// 历史剪贴板及其独立弹出窗口状态
+    clipboard: crate::clipboard::ClipboardHistory,
+    clip_win_open: bool,
+    clip_win_opened_at: Instant,
+    clip_win_was_focused: bool,
+    clip_win_styled: bool,
+    clip_query: String,
+    clip_page: usize,
+    clip_hover: Option<usize>,
+    clip_confirm_clear: bool,
+    pending_toggle_clipboard: bool,
     ball_synced: bool,
     #[cfg(windows)]
     native: Option<Native>,
@@ -477,6 +491,16 @@ impl FilesApp {
             quick_win_was_focused: false,
             quick_win_hover: None,
             quick_win_styled: false,
+            clipboard: crate::clipboard::ClipboardHistory::load(settings.clipboard_max_count),
+            clip_win_open: false,
+            clip_win_opened_at: Instant::now(),
+            clip_win_was_focused: false,
+            clip_win_styled: false,
+            clip_query: String::new(),
+            clip_page: 0,
+            clip_hover: None,
+            clip_confirm_clear: false,
+            pending_toggle_clipboard: false,
             ball_synced: false,
             #[cfg(windows)]
             native: None,
@@ -1231,6 +1255,11 @@ impl FilesApp {
                 if self.show_settings {
                     self.auto_start = win::is_auto_start_enabled();
                 }
+            }
+            if ui.button("").icon(IconName::Clipboard).icon_only().small()
+                .tooltip("历史剪贴板").clicked()
+            {
+                self.pending_toggle_clipboard = true;
             }
             // 右上角关闭：隐藏到托盘，不退出程序（全局热键 / 托盘可再呼出）。
             if ui.button("").icon(IconName::Close).icon_only().small().danger()
@@ -2819,6 +2848,40 @@ impl FilesApp {
                         }
                     }
                 });
+                ui.field("剪贴板历史").children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        let mut count = self.settings.clipboard_max_count as f32;
+                        if ui.number_input(&mut count, 0.0f32..=(crate::clipboard::MAX_CLIPBOARD_COUNT as f32)).w(76).changed() {
+                            let next = count.round().clamp(0.0, crate::clipboard::MAX_CLIPBOARD_COUNT as f32) as usize;
+                            if next != self.settings.clipboard_max_count {
+                                self.settings.clipboard_max_count = next;
+                                self.clipboard.set_max_count(next);
+                                self.persist();
+                                #[cfg(windows)]
+                                if let Some(native) = &self.native {
+                                    let enabled = next > 0;
+                                    native.set_clipboard_listener(enabled);
+                                    native.update_clipboard_hotkey(&self.settings.clipboard_hotkey, enabled);
+                                }
+                            }
+                        }
+                        ui.text("条（0 为关闭不记录，最大 500）").muted();
+                    });
+                });
+                ui.field("剪贴板热键").children(|ui| {
+                    if ui.text_input(&mut self.settings.clipboard_hotkey).w(120).changed() {
+                        if parse_hotkey(&self.settings.clipboard_hotkey).is_some() {
+                            self.persist();
+                            #[cfg(windows)]
+                            if let Some(native) = &self.native {
+                                native.update_clipboard_hotkey(
+                                    &self.settings.clipboard_hotkey,
+                                    self.settings.clipboard_max_count > 0,
+                                );
+                            }
+                        }
+                    }
+                });
                 #[cfg(windows)]
                 ui.field("单屏返回桌面").children(|ui| {
                     ui.column().gap(4).children(|ui| {
@@ -2905,9 +2968,10 @@ impl FilesApp {
                 });
             });
             ui.text(format!(
-                "当前快捷键：{}（主窗口） / {}（快捷窗口）",
+                "当前快捷键：{}（主窗口） / {}（快捷窗口） / {}（剪贴板）",
                 hint(&self.cfg.hotkey_toggle),
-                hint(&self.settings.quick_window_hotkey)
+                hint(&self.settings.quick_window_hotkey),
+                hint(&self.settings.clipboard_hotkey)
             )).muted();
             ui.text("配置：config.toml；运行数据：data\\config.json").muted();
         });
@@ -3109,6 +3173,243 @@ impl FilesApp {
         }
     }
 
+    fn toggle_clipboard_window(&mut self, app: &mut AppControl) {
+        if self.clip_win_open {
+            app.hide_window(clipboard_window());
+            self.clip_win_open = false;
+            return;
+        }
+        #[cfg(windows)]
+        let (cx, cy, wl, wt, wr, wb) = win::cursor_and_work_area(None);
+        #[cfg(not(windows))]
+        let (cx, cy, wl, wt, wr, wb) = (200.0_f32, 200.0_f32, 0.0_f32, 0.0_f32, 1920.0_f32, 1080.0_f32);
+
+        let width = 360.0_f32;
+        let height = 460.0_f32.min(((wb - wt) * 0.8).max(200.0));
+        let mut x = cx + 8.0;
+        let mut y = cy + 8.0;
+        if x + width > wr - 4.0 {
+            x = (cx - width - 8.0).max(wl + 4.0);
+        }
+        if y + height > wb - 4.0 {
+            y = (cy - height - 8.0).max(wt + 4.0);
+        }
+        x = x.clamp(wl + 4.0, (wr - width - 4.0).max(wl + 4.0));
+        y = y.clamp(wt + 4.0, (wb - height - 4.0).max(wt + 4.0));
+
+        if app.windows().contains(&clipboard_window()) {
+            #[cfg(windows)]
+            let _ = win::show_quick_window(CLIPBOARD_TITLE, x, y, width, height);
+            app.show_window(clipboard_window());
+            app.focus_window(clipboard_window());
+        } else {
+            let dark = self.is_dark();
+            let options = Options::new(CLIPBOARD_TITLE)
+                .size(width, height)
+                .position(x, y)
+                .decorations(false)
+                .resizable(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .appearance(if dark { Appearance::Dark } else { Appearance::Light })
+                .icon(icon())
+                .app_id("QuickFile")
+                .theme(base_theme(self.cfg.font_size_px(), dark))
+                .text_scale(TextScale::Fixed(1.0));
+            app.open_window(clipboard_window(), options);
+            app.focus_window(clipboard_window());
+            self.clip_win_styled = false;
+        }
+        self.clip_win_open = true;
+        self.clip_win_opened_at = Instant::now();
+        self.clip_win_was_focused = false;
+        self.clip_hover = None;
+        self.clip_page = 0;
+    }
+
+    fn clipboard_window_ui(&mut self, ui: &mut Ui<'_>) {
+        if !self.clip_win_open {
+            return;
+        }
+        if ui.window_focused() {
+            self.clip_win_was_focused = true;
+        } else if self.clip_win_was_focused
+            || self.clip_win_opened_at.elapsed() > Duration::from_millis(250)
+        {
+            ui.hide_window();
+            self.clip_win_open = false;
+            self.clip_confirm_clear = false;
+            return;
+        }
+        if ui.shortcut_pressed(Shortcut::new(Key::Escape)) {
+            if self.clip_confirm_clear {
+                self.clip_confirm_clear = false;
+            } else {
+                ui.hide_window();
+                self.clip_win_open = false;
+            }
+            return;
+        }
+
+        let dark = self.is_dark();
+        let bg = if dark { Color::hex(0x1e222a) } else { Color::hex(0xffffff) };
+        let border = if dark { Color::hex(0x333945) } else { Color::hex(0xe2e8f0) };
+        let hover_bg = if dark { Color::hex(0x2a2f3a) } else { Color::hex(0xf1f5f9) };
+        let pin_col = if dark { Color::hex(0xfbbf24) } else { Color::hex(0xd97706) };
+
+        let mut pick_idx: Option<usize> = None;
+        let mut toggle_pin_idx: Option<usize> = None;
+        let mut remove_idx: Option<usize> = None;
+        let mut clear_all = false;
+        let mut next_hover: Option<usize> = None;
+
+        ui.container(
+            cpui::Style::column()
+                .w_fill()
+                .h_fill()
+                .bg(bg)
+                .border(1.0, border)
+                .p(8)
+                .gap(6),
+        )
+        .children(|ui| {
+            // 顶部：搜索框 + 清空搜索 × + 清空全部（二次确认）
+            ui.row().gap(4).items_center().w_fill().children(|ui| {
+                let changed = ui.text_input(&mut self.clip_query)
+                    .placeholder("搜索剪贴板历史...")
+                    .w_fill()
+                    .changed();
+                if changed {
+                    self.clip_page = 0;
+                }
+                if !self.clip_query.is_empty()
+                    && ui.button("").icon(IconName::Close).icon_only().small()
+                        .tooltip("清空搜索").clicked()
+                {
+                    self.clip_query.clear();
+                    self.clip_page = 0;
+                }
+                if self.clip_confirm_clear {
+                    if ui.button("确认").small().danger().clicked() {
+                        clear_all = true;
+                        self.clip_confirm_clear = false;
+                    }
+                    if ui.button("取消").small().clicked() {
+                        self.clip_confirm_clear = false;
+                    }
+                } else if ui.button("清空").small().clicked() && !self.clipboard.items.is_empty() {
+                    self.clip_confirm_clear = true;
+                }
+            });
+
+            let q = self.clip_query.trim().to_ascii_lowercase();
+            let filtered: Vec<usize> = self.clipboard.items
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| q.is_empty() || e.text.to_ascii_lowercase().contains(&q))
+                .map(|(i, _)| i)
+                .collect();
+            let total = filtered.len();
+            let page_size = crate::clipboard::PAGE_SIZE;
+            let total_pages = total.div_ceil(page_size).max(1);
+            if self.clip_page >= total_pages {
+                self.clip_page = total_pages - 1;
+            }
+            let start = self.clip_page * page_size;
+            let end = (start + page_size).min(total);
+
+            // 中部：可滚动 + 分页列表（单页仅渲染最多 30 条摘要）
+            ui.scroll().fill().gap(2.0).children(|ui| {
+                if self.settings.clipboard_max_count == 0 {
+                    ui.container(cpui::Style::row().w_fill().px(6).py(12).items_center()).children(|ui| {
+                        ui.text("剪贴板历史已关闭（可在设置中调整最大数量）").text_size(12.0).muted();
+                    });
+                    return;
+                }
+                if total == 0 {
+                    ui.container(cpui::Style::row().w_fill().px(6).py(12).items_center()).children(|ui| {
+                        ui.text("暂无匹配的历史记录").text_size(12.0).muted();
+                    });
+                    return;
+                }
+                for &idx in &filtered[start..end] {
+                    let entry = &self.clipboard.items[idx];
+                    let summary = crate::clipboard::preview_text(&entry.text);
+                    let hovered = self.clip_hover == Some(idx);
+                    let (_, resp) = ui.container(
+                        cpui::Style::row()
+                            .w_fill()
+                            .px(6)
+                            .py(5)
+                            .gap(6)
+                            .items_center()
+                            .rounded(4)
+                            .when(hovered, |s| s.bg(hover_bg)),
+                    )
+                    .children_with_response(|ui| {
+                        let (_, body_resp) = ui.container(
+                            cpui::Style::row().w_fill().items_center().gap(4),
+                        )
+                        .children_with_response(|ui| {
+                            if entry.pinned {
+                                ui.text("★").text_size(11.0).text_color(pin_col);
+                            }
+                            ui.text(&summary).text_size(12.0).line_clamp(2).w_fill();
+                        });
+                        if body_resp.clicked() {
+                            pick_idx = Some(idx);
+                        }
+                        if ui.button(if entry.pinned { "取消" } else { "置顶" }).small().clicked() {
+                            toggle_pin_idx = Some(idx);
+                        }
+                        if ui.button("×").small().clicked() {
+                            remove_idx = Some(idx);
+                        }
+                    });
+                    if resp.hovered() {
+                        next_hover = Some(idx);
+                    }
+                }
+            });
+
+            // 底部：总数、磁盘占用与分页控制
+            ui.row().gap(6).items_center().w_fill().children(|ui| {
+                ui.text(format!(
+                    "共 {} 条 · {}",
+                    total,
+                    crate::clipboard::format_bytes(self.clipboard.disk_bytes)
+                )).text_size(11.0).muted();
+                ui.spacer();
+                if total_pages > 1 {
+                    if ui.button("上一页").small().clicked() && self.clip_page > 0 {
+                        self.clip_page -= 1;
+                    }
+                    ui.text(format!("{}/{}", self.clip_page + 1, total_pages)).text_size(11.0).muted();
+                    if ui.button("下一页").small().clicked() && self.clip_page + 1 < total_pages {
+                        self.clip_page += 1;
+                    }
+                }
+            });
+        });
+        self.clip_hover = next_hover;
+
+        if clear_all {
+            self.clipboard.clear();
+            self.clip_page = 0;
+        } else if let Some(idx) = toggle_pin_idx {
+            self.clipboard.toggle_pin(idx);
+        } else if let Some(idx) = remove_idx {
+            self.clipboard.remove(idx);
+        } else if let Some(idx) = pick_idx {
+            if let Some(entry) = self.clipboard.items.get(idx) {
+                #[cfg(windows)]
+                win::set_clipboard_text(&entry.text);
+                ui.hide_window();
+                self.clip_win_open = false;
+            }
+        }
+    }
+
 
 
 }
@@ -3117,6 +3418,10 @@ impl App for FilesApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if ui.window() == quick_window() {
             self.quick_window_ui(ui);
+            return;
+        }
+        if ui.window() == clipboard_window() {
+            self.clipboard_window_ui(ui);
             return;
         }
         // 位置与尺寸记忆：每帧记，关闭时 persist() 落盘。最小化时尺寸可能为 0，忽略。
@@ -3283,6 +3588,9 @@ impl App for FilesApp {
             let mut events = Vec::new();
             if let Some(native) = &self.native {
                 while let Ok(ev) = native.events.try_recv() { events.push(ev); }
+                while let Ok(text) = native.clipboard_rx.try_recv() {
+                    self.clipboard.record(text, self.settings.clipboard_max_count);
+                }
             }
             if let Some(watcher) = &self.dir_watcher {
                 while let Ok(ev) = watcher.rx.try_recv() { events.push(ev); }
@@ -3307,6 +3615,9 @@ impl App for FilesApp {
                     }
                     NativeEvent::ToggleQuickWindow => {
                         self.toggle_quick_window(app, None);
+                    }
+                    NativeEvent::ToggleClipboardWindow => {
+                        self.toggle_clipboard_window(app);
                     }
                     NativeEvent::BallRightClick(cx, cy) => {
                         self.toggle_quick_window(app, Some((cx, cy)));
@@ -3428,6 +3739,7 @@ impl App for FilesApp {
                                 self.settings.ball_pos = Some(p);
                             }
                             self.persist();
+                            self.clipboard.flush_now();
                             app.quit();
                             return;
                         }
@@ -3444,6 +3756,7 @@ impl App for FilesApp {
                         (p.stop)();
                     }
                     self.persist();
+                    self.clipboard.flush_now();
                     app.quit();
                     return;
                 }
@@ -3464,13 +3777,25 @@ impl App for FilesApp {
             }
         }
 
+        self.clipboard.flush_if_due();
+
+        if self.pending_toggle_clipboard {
+            self.pending_toggle_clipboard = false;
+            self.toggle_clipboard_window(app);
+        }
+
         // 原生层：托盘 + 全局热键在第一次 update 里装好（waker 就绪后）。
         #[cfg(windows)]
         if self.native.is_none() {
             crate::monitor_desktop::set_logger(|msg| log::info(msg));
             crate::explorer_up::set_logger(|msg| log::info(msg));
             crate::explorer_up::set_enabled(self.settings.explorer_blank_double_click_up);
-            self.native = Native::setup(&self.cfg, &self.settings.quick_window_hotkey);
+            self.native = Native::setup(
+                &self.cfg,
+                &self.settings.quick_window_hotkey,
+                &self.settings.clipboard_hotkey,
+                self.settings.clipboard_max_count > 0,
+            );
             if let Some(native) = &self.native {
                 let active_spec = if self.settings.single_monitor_win_d {
                     self.settings.single_monitor_desktop_hotkey.as_str()
@@ -3483,6 +3808,18 @@ impl App for FilesApp {
         #[cfg(windows)]
         if !self.ball_synced && self.native.is_some() {
             self.sync_ball();
+        }
+        #[cfg(windows)]
+        if self.clip_win_open {
+            if !app.windows().contains(&clipboard_window()) {
+                self.clip_win_open = false;
+            } else if !self.clip_win_styled {
+                if win::apply_quick_window_style(CLIPBOARD_TITLE) {
+                    self.clip_win_styled = true;
+                } else {
+                    app.waker().wake();
+                }
+            }
         }
         #[cfg(windows)]
         if self.quick_win_open {

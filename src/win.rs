@@ -23,10 +23,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
     FindFirstChangeNotificationW, FindNextChangeNotification, GetFileAttributesW,
 };
-use windows_sys::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_MOVE, OleInitialize};
+use windows_sys::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_MOVE, OleInitialize};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
@@ -81,6 +82,7 @@ use crate::app::TrayClick;
 pub enum NativeEvent {
     Toggle,            // 全局热键
     ToggleQuickWindow, // 快捷窗口全局热键
+    ToggleClipboardWindow, // 历史剪贴板弹窗全局热键
     Relaunch,          // 再次双击 exe
     Tray(TrayClick),
     DirChanged,        // FS 监听命中
@@ -91,12 +93,16 @@ pub enum NativeEvent {
 
 pub struct Native {
     pub events: Receiver<NativeEvent>,
+    pub clipboard_rx: Receiver<String>,
     tray_hwnd: HWND,
 }
 
 const WAKE_EVENT: &str = "Local\\QuickFile.ShowPanel\0";
 static TRAY_TX: OnceLock<Sender<NativeEvent>> = OnceLock::new();
 static EVENT_TX: OnceLock<Sender<NativeEvent>> = OnceLock::new();
+static CLIP_TX: OnceLock<Sender<String>> = OnceLock::new();
+static SUPPRESS_CLIP_TEXT: Mutex<Option<String>> = Mutex::new(None);
+static CLIP_LISTENING: AtomicBool = AtomicBool::new(false);
 static WAKE: OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
 static PLUGIN_MENU_LABELS: OnceLock<Vec<&'static str>> = OnceLock::new();
 
@@ -126,9 +132,11 @@ pub fn set_drag_zones(zones: Vec<(f32, f32, f32, f32)>) {
 fn wake_app() { if let Some(w) = WAKE.get() { w(); } }
 
 const WM_TRAY: u32 = WM_USER + 1;
+const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const HOTKEY_ID: i32 = 1;
 const HOTKEY_QUICK_ID: i32 = 2;
 const HOTKEY_MONITOR_DESKTOP_ID: i32 = 3;
+const HOTKEY_CLIPBOARD_ID: i32 = 4;
 static BALL_ENABLED: AtomicBool = AtomicBool::new(true);
 /// 是否固定悬浮球位置：固定后禁用拖动，只响应点击。
 static BALL_PINNED: AtomicBool = AtomicBool::new(false);
@@ -203,6 +211,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_HOTKEY if wparam as i32 == HOTKEY_MONITOR_DESKTOP_ID => {
             crate::monitor_desktop::trigger();
+        }
+        WM_HOTKEY if wparam as i32 == HOTKEY_CLIPBOARD_ID => {
+            if let Some(tx) = EVENT_TX.get() {
+                let _ = tx.send(NativeEvent::ToggleClipboardWindow);
+            }
+            wake_app();
+        }
+        WM_CLIPBOARDUPDATE => {
+            if CLIP_LISTENING.load(Ordering::Relaxed) {
+                if let Some(text) = read_clipboard_text() {
+                    let suppressed = SUPPRESS_CLIP_TEXT
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| {
+                            if g.as_deref() == Some(text.as_str()) {
+                                g.take();
+                                Some(())
+                            } else {
+                                None
+                            }
+                        })
+                        .is_some();
+                    if !suppressed {
+                        if let Some(tx) = CLIP_TX.get() {
+                            let _ = tx.send(text);
+                        }
+                        wake_app();
+                    }
+                }
+            }
         }
         WM_TRAY => match lparam as u32 {
             WM_LBUTTONDBLCLK => {
@@ -297,6 +335,10 @@ impl Drop for Native {
             UnregisterHotKey(self.tray_hwnd, HOTKEY_ID);
             UnregisterHotKey(self.tray_hwnd, HOTKEY_QUICK_ID);
             UnregisterHotKey(self.tray_hwnd, HOTKEY_MONITOR_DESKTOP_ID);
+            UnregisterHotKey(self.tray_hwnd, HOTKEY_CLIPBOARD_ID);
+            if CLIP_LISTENING.swap(false, Ordering::Relaxed) {
+                RemoveClipboardFormatListener(self.tray_hwnd);
+            }
             crate::monitor_desktop::shutdown();
             crate::explorer_up::shutdown();
             destroy_floating_ball();
@@ -311,9 +353,10 @@ impl Drop for Native {
 }
 
 impl Native {
-    pub fn setup(cfg: &Config, quick_hotkey: &str) -> Option<Self> {
+    pub fn setup(cfg: &Config, quick_hotkey: &str, clipboard_hotkey: &str, clipboard_enabled: bool) -> Option<Self> {
         let (tx, events) = channel();
-        if EVENT_TX.set(tx.clone()).is_err() || TRAY_TX.set(tx).is_err() {
+        let (clip_tx, clipboard_rx) = channel();
+        if EVENT_TX.set(tx.clone()).is_err() || TRAY_TX.set(tx).is_err() || CLIP_TX.set(clip_tx).is_err() {
             log::warn("事件通道已初始化过");
             return None;
         }
@@ -334,9 +377,15 @@ impl Native {
             // 注册配置里写的全局组合键（如 alt+q）和快捷窗口热键（默认 alt+1）。
             register_hotkey_id(hwnd, HOTKEY_ID, &cfg.hotkey_toggle);
             register_hotkey_id(hwnd, HOTKEY_QUICK_ID, quick_hotkey);
+            if clipboard_enabled {
+                register_hotkey_id(hwnd, HOTKEY_CLIPBOARD_ID, clipboard_hotkey);
+                if AddClipboardFormatListener(hwnd) != 0 {
+                    CLIP_LISTENING.store(true, Ordering::Relaxed);
+                }
+            }
             watch_show_event();
             log::info("原生层就绪：托盘 + 全局热键 + 目录监听");
-            Some(Self { events, tray_hwnd: hwnd })
+            Some(Self { events, clipboard_rx, tray_hwnd: hwnd })
         }
     }
 
@@ -350,6 +399,114 @@ impl Native {
         if !spec.trim().is_empty() {
             register_hotkey_id(self.tray_hwnd, HOTKEY_MONITOR_DESKTOP_ID, spec);
         }
+    }
+
+    pub fn update_clipboard_hotkey(&self, spec: &str, enabled: bool) {
+        unsafe { UnregisterHotKey(self.tray_hwnd, HOTKEY_CLIPBOARD_ID); }
+        if enabled && !spec.trim().is_empty() {
+            register_hotkey_id(self.tray_hwnd, HOTKEY_CLIPBOARD_ID, spec);
+        }
+    }
+
+    pub fn set_clipboard_listener(&self, enabled: bool) {
+        let was = CLIP_LISTENING.load(Ordering::Relaxed);
+        if enabled == was {
+            return;
+        }
+        unsafe {
+            if enabled {
+                if AddClipboardFormatListener(self.tray_hwnd) != 0 {
+                    CLIP_LISTENING.store(true, Ordering::Relaxed);
+                }
+            } else {
+                RemoveClipboardFormatListener(self.tray_hwnd);
+                CLIP_LISTENING.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn read_clipboard_text() -> Option<String> {
+    use windows_sys::Win32::System::Memory::GlobalSize;
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT as u32) == 0 {
+            return None;
+        }
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !opened {
+            return None;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT as u32);
+        if h.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let size = GlobalSize(h) / 2;
+        let ptr = GlobalLock(h) as *const u16;
+        if ptr.is_null() || size == 0 {
+            if !ptr.is_null() {
+                GlobalUnlock(h);
+            }
+            CloseClipboard();
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(ptr, size);
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let text = String::from_utf16_lossy(&slice[..end]);
+        GlobalUnlock(h);
+        CloseClipboard();
+        Some(text)
+    }
+}
+
+pub fn set_clipboard_text(text: &str) -> bool {
+    if let Ok(mut g) = SUPPRESS_CLIP_TEXT.lock() {
+        *g = Some(text.to_string());
+    }
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * std::mem::size_of::<u16>();
+    unsafe {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !opened {
+            if let Ok(mut g) = SUPPRESS_CLIP_TEXT.lock() {
+                g.take();
+            }
+            return false;
+        }
+        EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if h.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let ptr = GlobalLock(h) as *mut u16;
+        if ptr.is_null() {
+            GlobalFree(h);
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        GlobalUnlock(h);
+        let ok = !SetClipboardData(CF_UNICODETEXT as u32, h).is_null();
+        if !ok {
+            GlobalFree(h);
+        }
+        CloseClipboard();
+        ok
     }
 }
 
