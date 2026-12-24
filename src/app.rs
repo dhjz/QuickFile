@@ -3332,37 +3332,50 @@ impl FilesApp {
                     });
                     return;
                 }
+                let body_w = (ui.window_size().0 - 102.0).max(140.0);
                 for &idx in &filtered[start..end] {
                     let entry = &self.clipboard.items[idx];
                     let summary = crate::clipboard::preview_text(&entry.text);
                     let hovered = self.clip_hover == Some(idx);
+                    let text_w = if entry.pinned { (body_w - 18.0).max(80.0) } else { body_w };
                     let (_, resp) = ui.container(
                         cpui::Style::row()
                             .w_fill()
                             .px(6)
                             .py(5)
-                            .gap(6)
+                            .gap(4)
                             .items_center()
                             .rounded(4)
                             .when(hovered, |s| s.bg(hover_bg)),
                     )
                     .children_with_response(|ui| {
                         let (_, body_resp) = ui.container(
-                            cpui::Style::row().w_fill().items_center().gap(4),
+                            cpui::Style::row().w(Sizing::Fixed(body_w)).items_center().gap(4),
                         )
                         .children_with_response(|ui| {
                             if entry.pinned {
-                                ui.text("★").text_size(11.0).text_color(pin_col);
+                                ui.text("★").text_size(12.0).text_color(pin_col);
                             }
-                            ui.text(&summary).text_size(12.0).line_clamp(2).w_fill();
+                            ui.text(&summary)
+                                .text_size(13.0)
+                                .line_clamp(2)
+                                .w(Sizing::Fixed(text_w));
                         });
                         if body_resp.clicked() {
                             pick_idx = Some(idx);
                         }
-                        if ui.button(if entry.pinned { "取消" } else { "置顶" }).small().clicked() {
+                        let pin_btn = ui.button("")
+                            .icon(IconName::Pin)
+                            .icon_only()
+                            .small()
+                            .tooltip(if entry.pinned { "取消置顶" } else { "置顶" });
+                        let pin_btn = if entry.pinned { pin_btn.primary() } else { pin_btn };
+                        if pin_btn.clicked() {
                             toggle_pin_idx = Some(idx);
                         }
-                        if ui.button("×").small().clicked() {
+                        if ui.button("").icon(IconName::Close).icon_only().small()
+                            .tooltip("删除").clicked()
+                        {
                             remove_idx = Some(idx);
                         }
                     });
