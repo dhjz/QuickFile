@@ -370,6 +370,8 @@ pub struct FilesApp {
     quick_win_was_focused: bool,
     quick_win_hover: Option<usize>,
     quick_win_styled: bool,
+    quick_win_from_ball: bool,
+    pending_quit: bool,
     /// 历史剪贴板及其独立弹出窗口状态
     clipboard: crate::clipboard::ClipboardHistory,
     clip_win_open: bool,
@@ -491,6 +493,8 @@ impl FilesApp {
             quick_win_was_focused: false,
             quick_win_hover: None,
             quick_win_styled: false,
+            quick_win_from_ball: false,
+            pending_quit: false,
             clipboard: crate::clipboard::ClipboardHistory::load(settings.clipboard_max_count),
             clip_win_open: false,
             clip_win_opened_at: Instant::now(),
@@ -1260,6 +1264,13 @@ impl FilesApp {
                 .tooltip("历史剪贴板").clicked()
             {
                 self.pending_toggle_clipboard = true;
+            }
+            if let Some(shot_idx) = self.plugins.iter().position(|p| p.label.starts_with("截图")) {
+                if ui.button("").icon(IconName::Camera).icon_only().small()
+                    .tooltip(&self.plugins[shot_idx].label).clicked()
+                {
+                    (self.plugins[shot_idx].toggle)();
+                }
             }
             // 右上角关闭：隐藏到托盘，不退出程序（全局热键 / 托盘可再呼出）。
             if ui.button("").icon(IconName::Close).icon_only().small().danger()
@@ -3019,13 +3030,21 @@ impl FilesApp {
         #[cfg(not(windows))]
         let (cx, cy, wl, wt, wr, wb) = (200.0_f32, 200.0_f32, 0.0_f32, 0.0_f32, 1920.0_f32, 1080.0_f32);
 
-        let width = 240.0_f32;
+        let from_ball = at_cursor.is_some();
+        self.quick_win_from_ball = from_ball;
+        let width = if from_ball { 276.0_f32 } else { 240.0_f32 };
         let max_h = ((wb - wt) * 0.8).max(80.0);
         let count = self.settings.quick_items.len();
-        let raw_h = if count == 0 {
-            48.0
+        let list_h = if count == 0 {
+            40.0
         } else {
-            (count as f32 * 28.0 + 12.0).max(44.0)
+            (count as f32 * 28.0).max(32.0)
+        };
+        let raw_h = if from_ball {
+            let extra_rows = 2 + self.plugins.len(); // 固定悬浮球 + 已启用插件 + 退出
+            list_h + 13.0 + (extra_rows as f32 * 28.0) + 12.0
+        } else {
+            list_h + 12.0
         };
         let height = raw_h.min(max_h);
 
@@ -3103,6 +3122,13 @@ impl FilesApp {
 
         let mut open_path: Option<String> = None;
         let mut next_hover: Option<usize> = None;
+        let mut toggle_pin = false;
+        let mut toggle_plugin: Option<usize> = None;
+        let mut quit_clicked = false;
+        let divider_col = if dark { Color::hex(0x2f3542) } else { Color::hex(0xe5e7eb) };
+        let plugin_labels: Vec<String> = self.plugins.iter().map(|p| p.label.clone()).collect();
+        let ball_pinned = self.settings.ball_pinned;
+        let show_ball_menu = self.quick_win_from_ball;
 
         ui.container(
             cpui::Style::column()
@@ -3157,8 +3183,131 @@ impl FilesApp {
                 render_items(ui, &folders, IconName::FolderOpen, dir_col);
                 render_items(ui, &files, IconName::FileText, file_col);
             });
+
+            // 仅悬浮球右键召唤时在底部显示：固定悬浮球 + 已启用插件 + 退出
+            if show_ball_menu {
+                ui.container(cpui::Style::row().w_fill().py(4).px(4)).children(|ui| {
+                    ui.container(cpui::Style::row().w_fill().h(1.0).bg(divider_col));
+                });
+
+                let base_idx = 10_000usize;
+                let pin_hovered = self.quick_win_hover == Some(base_idx);
+                let (_, pin_resp) = ui.container(
+                    cpui::Style::row()
+                        .w_fill()
+                        .px(6)
+                        .py(5)
+                        .gap(6)
+                        .items_center()
+                        .rounded(4)
+                        .when(pin_hovered, |s| s.bg(hover_bg)),
+                )
+                .children_with_response(|ui| {
+                    let pin_col = if ball_pinned { Color::hex(0x2563eb) } else { file_col };
+                    ui.icon(IconName::Pin).size(14).text_color(pin_col);
+                    ui.text(if ball_pinned { "✓ 固定悬浮球" } else { "固定悬浮球" }).text_size(12.5);
+                });
+                if pin_resp.hovered() {
+                    next_hover = Some(base_idx);
+                }
+                if pin_resp.clicked() {
+                    toggle_pin = true;
+                }
+
+                for (idx, label) in plugin_labels.iter().enumerate() {
+                    let hover_id = base_idx + 1 + idx;
+                    let hovered = self.quick_win_hover == Some(hover_id);
+                    let icon_name = if label.starts_with("截图") {
+                        IconName::Camera
+                    } else if label.starts_with("显示/隐藏天气") {
+                        IconName::Sun
+                    } else {
+                        IconName::Info
+                    };
+                    let (_, resp) = ui.container(
+                        cpui::Style::row()
+                            .w_fill()
+                            .px(6)
+                            .py(5)
+                            .gap(6)
+                            .items_center()
+                            .rounded(4)
+                            .when(hovered, |s| s.bg(hover_bg)),
+                    )
+                    .children_with_response(|ui| {
+                        ui.icon(icon_name).size(14).text_color(file_col);
+                        ui.text(label.as_str()).text_size(12.5);
+                    });
+                    if resp.hovered() {
+                        next_hover = Some(hover_id);
+                    }
+                    if resp.clicked() {
+                        toggle_plugin = Some(idx);
+                    }
+                }
+
+                let quit_id = base_idx + 1 + plugin_labels.len();
+                let quit_hovered = self.quick_win_hover == Some(quit_id);
+                let (_, quit_resp) = ui.container(
+                    cpui::Style::row()
+                        .w_fill()
+                        .px(6)
+                        .py(5)
+                        .gap(6)
+                        .items_center()
+                        .rounded(4)
+                        .when(quit_hovered, |s| s.bg(hover_bg)),
+                )
+                .children_with_response(|ui| {
+                    ui.icon(IconName::Power).size(14).text_color(Color::hex(0xef4444));
+                    ui.text("退出").text_size(12.5);
+                });
+                if quit_resp.hovered() {
+                    next_hover = Some(quit_id);
+                }
+                if quit_resp.clicked() {
+                    quit_clicked = true;
+                }
+            }
         });
         self.quick_win_hover = next_hover;
+
+        if quit_clicked {
+            self.pending_quit = true;
+            ui.hide_window();
+            self.quick_win_open = false;
+            if let Some(w) = &self.waker {
+                w.wake();
+            }
+            return;
+        }
+
+        if toggle_pin {
+            self.settings.ball_pinned = !self.settings.ball_pinned;
+            #[cfg(windows)]
+            if let Some(p) = win::floating_ball_pos() {
+                self.settings.ball_pos = Some(p);
+            }
+            self.persist();
+            #[cfg(windows)]
+            win::set_ball_pinned(self.settings.ball_pinned);
+            self.set_status(if self.settings.ball_pinned {
+                "已固定悬浮球位置，仅可点击"
+            } else {
+                "已取消固定悬浮球，可拖动"
+            });
+            ui.hide_window();
+            self.quick_win_open = false;
+            return;
+        }
+        if let Some(idx) = toggle_plugin {
+            if let Some(p) = self.plugins.get(idx) {
+                (p.toggle)();
+            }
+            ui.hide_window();
+            self.quick_win_open = false;
+            return;
+        }
 
         if let Some(p) = open_path {
             if std::path::Path::new(&p).exists() {
@@ -3335,9 +3484,10 @@ impl FilesApp {
                 let body_w = (ui.window_size().0 - 102.0).max(140.0);
                 for &idx in &filtered[start..end] {
                     let entry = &self.clipboard.items[idx];
-                    let summary = crate::clipboard::preview_text(&entry.text);
+                    let raw_summary = crate::clipboard::preview_text(&entry.text);
                     let hovered = self.clip_hover == Some(idx);
                     let text_w = if entry.pinned { (body_w - 18.0).max(80.0) } else { body_w };
+                    let summary = crate::clipboard::hard_wrap_two_lines(&raw_summary, text_w, 13.0);
                     let (_, resp) = ui.container(
                         cpui::Style::row()
                             .w_fill()
@@ -3568,7 +3718,7 @@ impl App for FilesApp {
             self.plugins = crate::plugins::start_all();
             #[cfg(windows)]
             {
-                let labels: Vec<&'static str> = self.plugins.iter().map(|p| p.label).collect();
+                let labels: Vec<String> = self.plugins.iter().map(|p| p.label.clone()).collect();
                 win::set_plugin_menu_items(labels);
             }
         }
@@ -3761,6 +3911,20 @@ impl App for FilesApp {
             }
         }
 
+        if self.pending_quit {
+            self.pending_quit = false;
+            for p in self.plugins.drain(..) {
+                (p.stop)();
+            }
+            #[cfg(windows)]
+            if let Some(p) = win::floating_ball_pos() {
+                self.settings.ball_pos = Some(p);
+            }
+            self.persist();
+            self.clipboard.flush_now();
+            app.quit();
+            return;
+        }
         self.poll_update_events();
         if let Some(staging) = self.pending_apply_update.take() {
             match crate::updater::launch_apply_and_restart(&staging) {
@@ -3825,7 +3989,12 @@ impl App for FilesApp {
         #[cfg(windows)]
         if self.clip_win_open {
             if !app.windows().contains(&clipboard_window()) {
-                self.clip_win_open = false;
+                if self.clip_win_styled {
+                    self.clip_win_open = false;
+                } else {
+                    // open_window 当帧窗口尚未进入 app.windows()，不能清掉 open 标志，否则首帧会空白。
+                    app.waker().wake();
+                }
             } else if !self.clip_win_styled {
                 if win::apply_quick_window_style(CLIPBOARD_TITLE) {
                     self.clip_win_styled = true;
@@ -3837,7 +4006,12 @@ impl App for FilesApp {
         #[cfg(windows)]
         if self.quick_win_open {
             if !app.windows().contains(&quick_window()) {
-                self.quick_win_open = false;
+                if self.quick_win_styled {
+                    self.quick_win_open = false;
+                } else {
+                    // open_window 当帧窗口尚未进入 app.windows()，不能清掉 open 标志，否则首帧会空白。
+                    app.waker().wake();
+                }
             } else if !self.quick_win_styled {
                 if win::apply_quick_window_style(QUICK_TITLE) {
                     self.quick_win_styled = true;
@@ -3894,6 +4068,10 @@ impl App for FilesApp {
     fn close_requested(&mut self, window: Window) -> bool {
         if window == quick_window() {
             self.quick_win_open = false;
+            return true;
+        }
+        if window == clipboard_window() {
+            self.clip_win_open = false;
             return true;
         }
         self.settings.window_visible = false;

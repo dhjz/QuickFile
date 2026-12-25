@@ -18,7 +18,7 @@ pub fn start() -> Option<PluginEntry> {
     let toggle_ctrl = ctrl.clone();
     let stop_ctrl = ctrl;
     Some(PluginEntry {
-        label: "显示/隐藏天气",
+        label: "显示/隐藏天气".into(),
         toggle: Box::new(move || {
             if let Ok(guard) = toggle_ctrl.lock() {
                 if let Some(c) = guard.as_ref() {

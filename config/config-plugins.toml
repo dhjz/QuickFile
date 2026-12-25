@@ -47,3 +47,20 @@ mailbox = "INBOX"
 sender_filter = []
 subject_filter = []
 custom_patterns = []
+
+[shot]
+enabled = true
+# 全局快捷键（进入框选，留空则不注册）
+hotkey = "alt+shift+s"
+# 点击「保存」时的输出目录（支持 ~ 与环境变量，默认桌面）
+save_dir = "~/Desktop"
+# 记住上次「另存为」选择的目录（留空则默认使用 save_dir）
+save_as_dir = ""
+# 默认保存格式：png / jpg_92 / jpg_85 / jpg_80 / jpg_75
+save_format = "png"
+# 自动滚动每次发送的滚轮格数（1-20；远程桌面建议 4-6）
+auto_scroll_step = 5
+# 滚动长图最大高度（像素，2000-50000）
+max_height = 40000
+# 手动滚动连续未对齐多少次后自动接续新位置（1-20，默认 6）
+manual_low_match_limit = 6

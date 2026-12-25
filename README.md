@@ -22,7 +22,8 @@
 - **排序**：修改时间 / 名称 / 类型 / 大小，均支持正序倒序，默认修改时间倒序。
 - **文件列表**：只列当前目录第一层；双击子目录进入下一层；隐藏/系统文件可配（默认显示）。支持列表 / 图标两种显示模式，图标模式悬停显示完整路径、修改时间和大小。
 - **文件暂存区**：面板底部提供文件暂存区，仅保存文件路径快链（不复制文件本身），支持拖入/右键加入、拖出、移除与清空。
-- **快捷入口与桌面悬浮球**：暂存区旁提供「快捷」常用文件/文件夹列表（支持添加、点击直达、右键移除与清空），并支持独立快捷弹出窗口（默认全局热键 `alt+1` 呼出）；桌面默认提供可拖拽的半透明悬浮球（默认 30px、40% 透明度），左键点击切换主窗口、右键在鼠标位置呼出快捷窗，可在设置面板调整开关、直径、颜色与透明度。
+- **快捷入口与桌面悬浮球**：暂存区旁提供「快捷」常用文件/文件夹列表（支持添加、点击直达、右键移除与清空），并支持独立快捷弹出窗口（默认全局热键 `alt+1` 呼出）；桌面默认提供可拖拽的半透明悬浮球（默认 30px、40% 透明度），左键点击切换主窗口、右键在鼠标位置呼出快捷窗（悬浮球右键底部默认带「固定悬浮球」、已启用插件开关（含快捷键提示）与「退出」；`Alt+1` 呼出则保持精简列表），可在设置面板调整开关、直径、颜色与透明度。
+- **历史剪贴板**：主窗口顶栏提供剪贴板按钮（默认全局热键 `alt+v` 呼出独立弹出窗口），记录文本剪贴板历史（上限最高 500 条、可配），支持搜索过滤、分页浏览（30 条/页）、置顶、删除与清空；采用 Deflate 压缩存储在 `data/clipboard.bin`。
 - **桌面与资源管理器增强**：可在设置面板按需开启「单屏返回桌面」（默认热键 `alt+d`，仅最小化/还原鼠标所在屏幕的普通应用窗口）和「系统资源管理器空白处双击返回上一级」（仅在资源管理器前台时按需挂载鼠标钩子，不含桌面与文件对话框）。
 - **交互与冲突处理**：列表模式和图标模式均支持 Ctrl/Shift 多选；定时刷新不打断选择；双击文件用 `ShellExecute` 走系统默认关联；`Ctrl+C` 复制文件本身（`CF_HDROP`，可粘贴到资源管理器），`Ctrl+X` 剪切文件（粘贴时移动，支持与资源管理器互剪贴），`Ctrl+Shift+C` 复制文件路径文本；外部文件可拖进窗口复制到当前目录，同名时弹出粘贴冲突处理窗口（覆盖 / 跳过 / 自动重命名）；`F2` 重命名、`Delete` 删回收站、`F5` 刷新；文件可直接拖出到浏览器上传框等外部窗口（OLE `DoDragDrop`）。
 - **右键菜单与外部工具**：自绘右键菜单，内置打开 / 打开文件位置 / 复制文件 / 剪切文件 / 复制路径 / 重命名 / 删除到回收站 / 刷新 / 暂存区等动作；配置 `notepadpp` / `bandizip` 路径后支持「用 Notepad++ 打开」、Bandizip 压缩与自动解压；`config.toml` 的 `[[menu]]` 可追加自定义命令（如 `code %1`）。
@@ -82,6 +83,10 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run
 | 日期 | 配置文件 | 变更 | 配置项 | 默认值 / 说明 |
 | ---- | -------- | ---- | ------ | ------------- |
 | 2026-12-20 | `config.toml`、`config-plugins.toml` | 初始基线 | `config.toml`：`title`、`width`、`height`、`min_width`、`min_height`、`opacity`、`z_order`、`resize_edges`、`font_size`、`padding`、`theme`、`view_mode`、`icon_item_width`、`icon_single_line_title`、`show_folder_size`、`hotkey_toggle`、`relaunch`、`auto_refresh`、`show_hidden`、`system_icons`、`notepadpp`、`bandizip`、`update_mirror`、`[[menu]]`（`label`、`command`）；`config-plugins.toml`：`[weather]`：`enabled`、`theme`、`title`、`places`、`latitudes`、`longitudes`、`weather_cache_minutes`、`show_clock`、`margin`、`card_width`、`cache_file`、`api_timeout_secs`；`[mail]`：`enabled`、`theme`、`title`、`hotkey`、`hotkey_auto_wait`、`poll_interval_secs`、`wait_interval_secs`、`wait_timeout_secs`、`auto_copy`、`show_on_code`、`topmost`、`margin`、`card_width`、`custom_patterns`；`[[mail.accounts]]`：`name`、`enabled`、`imap_host`、`imap_port`、`username`、`password`、`mailbox`、`sender_filter`、`subject_filter`、`custom_patterns` | 当前全部字段以 [config/config.toml](config/config.toml) 与 [config/config-plugins.toml](config/config-plugins.toml) 模板为准；缺失字段回退程序内置默认值 |
+| 2026-12-25 | `config-plugins.toml` | 新增 | `[shot]`：`enabled`、`hotkey`、`save_dir`、`auto_scroll_step`、`max_height` | 截图与滚动长截图插件配置；默认 `enabled = true`、`hotkey = "alt+shift+a"`、`save_dir = "~/Desktop"`、`auto_scroll_step = 5`、`max_height = 24000` |
+| 2026-12-25 | `config-plugins.toml` | 新增 | `[shot]`：`save_format`、`save_as_dir` | 默认保存格式（`png` / `jpg_92` / `jpg_85` / `jpg_80` / `jpg_75`，默认 `"png"`）；`save_as_dir` 记住上次「另存为」目录（留空回退 `save_dir`） |
+| 2026-12-25 | `config-plugins.toml` | 修改 | `[shot]`：`hotkey` | 默认截图热键从 `"alt+shift+a"` 调整为 `"alt+shift+s"` |
+| 2026-12-25 | `config-plugins.toml` | 新增 | `[shot]`：`manual_low_match_limit` | 手动滚动连续未对齐容错次数（超过后自动接续新位置），范围 `1-20`，默认 `6` |
 
 ## 自己编译
 
@@ -114,10 +119,12 @@ QuickFile/
 ├── icons/                          应用图标资源
 ├── plugins/                        可选内置插件（--features plugins）
 │   ├── weather/                    桌面透明天气与时钟卡片
-│   └── mail/                       邮箱验证码自动提取浮窗（IMAP + TLS）
+│   ├── mail/                       邮箱验证码自动提取浮窗（IMAP + TLS）
+│   └── shot/                       区域截图与滚动长截图（自动/手动双模式）
 └── src/
     ├── main.rs                     入口、单实例、崩溃日志
-    ├── app.rs                      UI + 事件循环（文件夹 / 文件表 / 暂存区 / 快捷窗 / 设置 / 右键菜单）
+    ├── app.rs                      UI + 事件循环（文件夹 / 文件表 / 暂存区 / 快捷窗 / 剪贴板 / 设置 / 右键菜单）
+    ├── clipboard.rs                文本剪贴板历史（Deflate 压缩持久化、置顶、分页）
     ├── win.rs                      Win32：热键、悬浮球、托盘、剪贴板、OLE 拖出、系统图标、自启、目录监听
     ├── fs.rs                       文件扫描 + 排序（纯逻辑，可测）
     ├── create.rs                   快速新建文件/文件夹与最小 OOXML（.docx / .xlsx）生成
@@ -143,6 +150,7 @@ QuickFile/
 
 - **天气卡片（`plugins/weather`）**：桌面右上角透明天气与时钟小组件，基于 `cpui::Offscreen` + 单线程 `D3D11 / DXGI / DirectComposition` 渲染，挂载在桌面壁纸上方、桌面图标下方，不响应 `Win+D`，支持鼠标穿透与工作集内存自动裁剪（日常约 ~8 MB）。
 - **邮箱验证码（`plugins/mail`）**：基于  IMAP + TLS 的邮箱验证码自动提取浮窗，支持多邮箱账号（`[[mail.accounts]]`）、后台定时轮询与「等码」高频轮询、发件人/主题过滤、自定义正则及中英文上下文多码消歧；收到新验证码后自动复制到剪贴板并弹出展示，支持全局快捷键（默认 `alt+r`）呼出并自动开始等码。后台轮询常驻但**浮窗未显示时不创建渲染资源**，首次显示时才初始化 `cpui::Offscreen` + `D3D11 / DXGI / DirectComposition`，隐藏或关闭后立即释放并裁剪工作集。
+- **截图与滚动长截图（`plugins/shot`）**：零新增第三方依赖（纯 Win32 + WIC + `cpui::Offscreen`），默认全局热键 `alt+shift+s`（主窗口顶栏相机按钮、托盘与悬浮球右键菜单也可触发，菜单自动显示当前热键）。支持双屏随鼠标自动切换、DWM 顶层窗口自动吸附、8 向边角微调、双击选区/预览直接复制剪贴板；滚动长截图提供**自动滚动**（`S`，按选区高度自适应步长、抗远程桌面压缩微噪与动态 sticky 头尾屏蔽、`Space` 暂停/继续、`Enter` 完成、`Esc` 取消、管理员窗口自动检测切手动）和**手动滚动**（`M`，支持可配置的 `manual_low_match_limit` 未对齐容错后自动接续）；长图采用双缓冲预缩放预览窗，零闪屏浏览。支持 **`png`、`jpg_92`、`jpg_85`、`jpg_80`、`jpg_75`** 格式下拉切换与「保存 / 另存为」（记忆上次目录，Toast 显示图片体积），关闭后立即释放全屏 DIB 与离屏面板并裁剪工作集。
 
 ### 配置与数据目录
 
@@ -190,6 +198,16 @@ mailbox = "INBOX"
 sender_filter = []             # 可选：发件人关键词过滤
 subject_filter = []            # 可选：主题关键词过滤
 custom_patterns = []           # 可选：账号级自定义验证码正则
+
+[shot]
+enabled = true
+hotkey = "alt+shift+s"         # 全局快捷键（进入框选，留空则不注册）
+save_dir = "~/Desktop"         # 点击「保存」时的输出目录（支持 ~ 与环境变量）
+save_as_dir = ""               # 记住上次「另存为」选择的目录（留空则回退 save_dir）
+save_format = "png"            # 默认保存格式：png / jpg_92 / jpg_85 / jpg_80 / jpg_75
+auto_scroll_step = 5           # 自动滚动最大滚轮格数（实际按选区高度自适应）
+max_height = 40000             # 滚动长图最大高度（像素，2000-50000）
+manual_low_match_limit = 6     # 手动滚动连续未对齐容错次数（超过后自动接续）
 ```
 
 - **运行数据**：`app.log`、`config.json`、`weather-cache.json` 等运行期生成文件统一存放在 exe 同目录的 `data/` 子目录下，保持主目录整洁。

@@ -63,7 +63,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW,
     SetWindowPos, TrackPopupMenu, TPM_RETURNCMD, TPM_RIGHTBUTTON, GWLP_WNDPROC, WINDOWPOS,
     IMAGE_ICON, LR_DEFAULTCOLOR, LWA_ALPHA, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
     WM_RBUTTONUP, WM_USER, WM_WINDOWPOSCHANGING, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
 };
 
@@ -104,9 +104,9 @@ static CLIP_TX: OnceLock<Sender<String>> = OnceLock::new();
 static SUPPRESS_CLIP_TEXT: Mutex<Option<String>> = Mutex::new(None);
 static CLIP_LISTENING: AtomicBool = AtomicBool::new(false);
 static WAKE: OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
-static PLUGIN_MENU_LABELS: OnceLock<Vec<&'static str>> = OnceLock::new();
+static PLUGIN_MENU_LABELS: OnceLock<Vec<String>> = OnceLock::new();
 
-pub fn set_plugin_menu_items(labels: Vec<&'static str>) {
+pub fn set_plugin_menu_items(labels: Vec<String>) {
     let _ = PLUGIN_MENU_LABELS.set(labels);
 }
 /// 当前选中的文件路径，app 每帧写入；窗口子类在鼠标拖动开始时读它启动 OLE 拖放。
@@ -243,9 +243,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
         }
         WM_TRAY => match lparam as u32 {
-            WM_LBUTTONDBLCLK => {
+            WM_LBUTTONUP => {
                 if let Some(tx) = TRAY_TX.get() {
-                    let _ = tx.send(NativeEvent::Relaunch);
+                    let _ = tx.send(NativeEvent::Tray(TrayClick::Toggle));
                 }
                 wake_app();
             }
@@ -2056,6 +2056,192 @@ static BALL_STATE: Mutex<BallDragState> = Mutex::new(BallDragState {
 });
 
 const BALL_TIMER_ID: usize = 1;
+const BALL_Z_RECHECK_TIMER_ID: usize = 2;
+const BALL_TIMER_FALLBACK_MS: u32 = 500;
+const BALL_Z_RECHECK_DELAY_MS: u32 = 120;
+const BALL_Z_RECHECK_TICKS: u8 = 3;
+const WM_BALL_SYNC_STATE: u32 = WM_USER + 20;
+
+type BallWinEventProc = Option<
+    unsafe extern "system" fn(
+        h_win_event_hook: isize,
+        event: u32,
+        hwnd: HWND,
+        id_object: i32,
+        id_child: i32,
+        id_event_thread: u32,
+        dwms_event_time: u32,
+    ),
+>;
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetWinEventHook(
+        event_min: u32,
+        event_max: u32,
+        hmod_win_event_proc: isize,
+        pfn_win_event_proc: BallWinEventProc,
+        id_process: u32,
+        id_thread: u32,
+        dw_flags: u32,
+    ) -> isize;
+    fn UnhookWinEvent(h_win_event_hook: isize) -> i32;
+}
+
+const BALL_EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const BALL_EVENT_SYSTEM_CAPTURESTART: u32 = 0x0008;
+const BALL_EVENT_SYSTEM_CAPTUREEND: u32 = 0x0009;
+const BALL_EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
+const BALL_EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
+const BALL_WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+const BALL_WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+
+thread_local! {
+    static BALL_HOOK_HANDLES: std::cell::Cell<[isize; 3]> = const { std::cell::Cell::new([0; 3]) };
+    static BALL_SYNC_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BALL_Z_RECHECK_LEFT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+unsafe extern "system" fn ball_win_event_proc(
+    _hook: isize,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    let already_pending = BALL_SYNC_PENDING.with(|c| {
+        let p = c.get();
+        if !p {
+            c.set(true);
+        }
+        p
+    });
+    if already_pending {
+        return;
+    }
+    let ball_raw = BALL_HWND.load(Ordering::Relaxed);
+    if ball_raw != 0 {
+        let ok = unsafe { PostMessageW(ball_raw as HWND, WM_BALL_SYNC_STATE, 0, 0) };
+        if ok == 0 {
+            BALL_SYNC_PENDING.with(|c| c.set(false));
+        }
+    } else {
+        BALL_SYNC_PENDING.with(|c| c.set(false));
+    }
+}
+
+fn install_ball_win_event_hooks() {
+    let flags = BALL_WINEVENT_OUTOFCONTEXT | BALL_WINEVENT_SKIPOWNPROCESS;
+    unsafe {
+        let h1 = SetWinEventHook(
+            BALL_EVENT_SYSTEM_FOREGROUND,
+            BALL_EVENT_SYSTEM_FOREGROUND,
+            0,
+            Some(ball_win_event_proc),
+            0,
+            0,
+            flags,
+        );
+        let h2 = SetWinEventHook(
+            BALL_EVENT_SYSTEM_MINIMIZESTART,
+            BALL_EVENT_SYSTEM_MINIMIZEEND,
+            0,
+            Some(ball_win_event_proc),
+            0,
+            0,
+            flags,
+        );
+        let h3 = SetWinEventHook(
+            BALL_EVENT_SYSTEM_CAPTURESTART,
+            BALL_EVENT_SYSTEM_CAPTUREEND,
+            0,
+            Some(ball_win_event_proc),
+            0,
+            0,
+            flags,
+        );
+        BALL_HOOK_HANDLES.with(|c| c.set([h1, h2, h3]));
+    }
+}
+
+fn remove_ball_win_event_hooks() {
+    let handles = BALL_HOOK_HANDLES.with(|c| c.replace([0; 3]));
+    BALL_SYNC_PENDING.with(|c| c.set(false));
+    for h in handles {
+        if h != 0 {
+            unsafe {
+                UnhookWinEvent(h);
+            }
+        }
+    }
+}
+
+fn ball_wide_eq_ascii(buf: &[u16], s: &str) -> bool {
+    buf.len() == s.len() && buf.iter().zip(s.bytes()).all(|(&w, b)| w == b as u16)
+}
+
+fn is_desktop_or_taskbar_class_wide(buf: &[u16]) -> bool {
+    ball_wide_eq_ascii(buf, "Progman")
+        || ball_wide_eq_ascii(buf, "WorkerW")
+        || ball_wide_eq_ascii(buf, "Shell_TrayWnd")
+        || ball_wide_eq_ascii(buf, "Shell_SecondaryTrayWnd")
+        || ball_wide_eq_ascii(buf, "Windows.UI.Core.CoreWindow")
+        || ball_wide_eq_ascii(buf, "TopLevelWindowForOverflowXamlIsland")
+        || ball_wide_eq_ascii(buf, "NotifyIconOverflowWindow")
+        || ball_wide_eq_ascii(buf, "Xaml_WindowedPopupClass")
+}
+
+unsafe fn sync_ball_visibility_and_zorder(hwnd: HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_TOPMOST, IsWindowVisible};
+    if !BALL_ENABLED.load(Ordering::Relaxed) {
+        BALL_FULLSCREEN_HIDDEN.store(false, Ordering::Relaxed);
+        return;
+    }
+    let fullscreen = unsafe { is_foreground_fullscreen(hwnd) };
+    let was_fullscreen = BALL_FULLSCREEN_HIDDEN.swap(fullscreen, Ordering::Relaxed);
+    if fullscreen {
+        if !was_fullscreen {
+            unsafe { ShowWindow(hwnd, SW_HIDE) };
+            log::info("检测到全屏窗口，隐藏悬浮球并暂停置顶");
+        }
+        return;
+    }
+    if was_fullscreen {
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            ShowWindow(hwnd, SW_SHOWNA);
+        }
+        log::info("退出全屏，恢复显示悬浮球");
+        return;
+    }
+    // 无条件重新置顶并确保可见：Win11 开始菜单关闭后 is_ball_above_taskbar 可能误判，
+    // 已通过 500ms 降频 + 移除 EVENT_OBJECT_LOCATIONCHANGE 控制开销。
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOWNA);
+        }
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
 const BALL_CLASS: &[u16] = &[
     'Q' as u16, 'u' as u16, 'i' as u16, 'c' as u16, 'k' as u16, 'F' as u16, 'i' as u16, 'l' as u16,
     'e' as u16, 'B' as u16, 'a' as u16, 'l' as u16, 'l' as u16, 0,
@@ -2091,6 +2277,7 @@ fn default_ball_pos(size: i32) -> (i32, i32) {
     clamp_ball_pos(work.right - size - margin, work.bottom - size - margin, size)
 }
 
+#[cfg(test)]
 fn is_desktop_or_taskbar_class(name: &str) -> bool {
     matches!(
         name,
@@ -2105,9 +2292,9 @@ fn window_covers_monitor(win: RECT, mon: RECT) -> bool {
         && win.bottom >= mon.bottom
 }
 
-/// 判断前台是否存在全屏窗口：独占全屏用 `SHQueryUserNotificationState`，
-/// 无边框全屏（含浏览器 F11）用前台窗口矩形覆盖 `rcMonitor` 判定。
-unsafe fn is_foreground_fullscreen() -> bool {
+/// 判断悬浮球所在显示器上是否存在全屏前台窗口（其他显示器全屏不影响本屏悬浮球）：
+/// 独占全屏用 `SHQueryUserNotificationState`，无边框全屏（含浏览器 F11）用前台窗口矩形覆盖 `rcMonitor` 判定。
+unsafe fn is_foreground_fullscreen(ball_hwnd: HWND) -> bool {
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
@@ -2117,6 +2304,17 @@ unsafe fn is_foreground_fullscreen() -> bool {
     };
 
     unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() || hwnd == ball_hwnd || IsWindowVisible(hwnd) == 0 {
+            return false;
+        }
+
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let ball_mon = MonitorFromWindow(ball_hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() || ball_mon.is_null() || monitor != ball_mon {
+            return false;
+        }
+
         let mut state = 0;
         if SHQueryUserNotificationState(&mut state) == S_OK
             && state == QUNS_RUNNING_D3D_FULL_SCREEN
@@ -2124,18 +2322,10 @@ unsafe fn is_foreground_fullscreen() -> bool {
             return true;
         }
 
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
-            return false;
-        }
-
-        let mut class_buf = [0u16; 256];
+        let mut class_buf = [0u16; 64];
         let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
-        if len > 0 {
-            let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
-            if is_desktop_or_taskbar_class(&class_name) {
-                return false;
-            }
+        if len > 0 && is_desktop_or_taskbar_class_wide(&class_buf[..len as usize]) {
+            return false;
         }
 
         let mut win_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -2143,10 +2333,6 @@ unsafe fn is_foreground_fullscreen() -> bool {
             return false;
         }
 
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        if monitor.is_null() {
-            return false;
-        }
         let mut mon_info: MONITORINFO = std::mem::zeroed();
         mon_info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
         if GetMonitorInfoW(monitor, &mut mon_info) == 0 {
@@ -2159,7 +2345,7 @@ unsafe fn is_foreground_fullscreen() -> bool {
 unsafe extern "system" fn ball_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, SetCapture};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        HTCLIENT, HWND_TOPMOST, IsWindowVisible, MA_NOACTIVATE, WM_MOUSEACTIVATE, WM_TIMER,
+        HTCLIENT, HWND_TOPMOST, KillTimer, MA_NOACTIVATE, SetTimer, WM_MOUSEACTIVATE, WM_TIMER,
     };
     const WM_CAPTURECHANGED: u32 = 0x0215;
 
@@ -2172,45 +2358,28 @@ unsafe extern "system" fn ball_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 wp.hwndInsertAfter = HWND_TOPMOST;
             }
         }
+        WM_BALL_SYNC_STATE => unsafe {
+            BALL_SYNC_PENDING.with(|c| c.set(false));
+            sync_ball_visibility_and_zorder(hwnd);
+            // Win11 开始菜单/任务栏关闭动画约 200~300ms，挂有限次短定时器（120ms x 3）覆盖过渡期后销毁。
+            BALL_Z_RECHECK_LEFT.with(|c| c.set(BALL_Z_RECHECK_TICKS));
+            SetTimer(hwnd, BALL_Z_RECHECK_TIMER_ID, BALL_Z_RECHECK_DELAY_MS, None);
+            return 0;
+        },
+        WM_TIMER if wparam == BALL_Z_RECHECK_TIMER_ID => unsafe {
+            let left = BALL_Z_RECHECK_LEFT.with(|c| {
+                let v = c.get().saturating_sub(1);
+                c.set(v);
+                v
+            });
+            if left == 0 {
+                let _ = KillTimer(hwnd, BALL_Z_RECHECK_TIMER_ID);
+            }
+            sync_ball_visibility_and_zorder(hwnd);
+            return 0;
+        },
         WM_TIMER if wparam == BALL_TIMER_ID => unsafe {
-            if !BALL_ENABLED.load(Ordering::Relaxed) {
-                BALL_FULLSCREEN_HIDDEN.store(false, Ordering::Relaxed);
-                return 0;
-            }
-            let fullscreen = is_foreground_fullscreen();
-            let was_fullscreen = BALL_FULLSCREEN_HIDDEN.swap(fullscreen, Ordering::Relaxed);
-            if fullscreen {
-                if !was_fullscreen {
-                    ShowWindow(hwnd, SW_HIDE);
-                    log::info("检测到全屏窗口，隐藏悬浮球并暂停置顶");
-                }
-                return 0;
-            }
-            if was_fullscreen {
-                SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-                ShowWindow(hwnd, SW_SHOWNA);
-                log::info("退出全屏，恢复显示悬浮球");
-                return 0;
-            }
-            if IsWindowVisible(hwnd) != 0 {
-                SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
+            sync_ball_visibility_and_zorder(hwnd);
             return 0;
         },
         WM_LBUTTONDOWN => unsafe {
@@ -2351,7 +2520,8 @@ fn ensure_ball_window() -> HWND {
         );
         if !hwnd.is_null() {
             BALL_HWND.store(hwnd as usize, Ordering::Relaxed);
-            SetTimer(hwnd, BALL_TIMER_ID, 500, None);
+            install_ball_win_event_hooks();
+            SetTimer(hwnd, BALL_TIMER_ID, BALL_TIMER_FALLBACK_MS, None);
         }
         hwnd
     }
@@ -2363,6 +2533,8 @@ unsafe fn destroy_floating_ball() {
     if !hwnd.is_null() {
         unsafe {
             let _ = KillTimer(hwnd, BALL_TIMER_ID);
+            let _ = KillTimer(hwnd, BALL_Z_RECHECK_TIMER_ID);
+            remove_ball_win_event_hooks();
             DestroyWindow(hwnd);
         }
     }
@@ -2483,7 +2655,7 @@ pub fn sync_floating_ball(
     };
 
     render_ball_layered(hwnd, size, color, opacity);
-    let fullscreen = unsafe { is_foreground_fullscreen() };
+    let fullscreen = unsafe { is_foreground_fullscreen(hwnd) };
     let was_fullscreen = BALL_FULLSCREEN_HIDDEN.swap(fullscreen, Ordering::Relaxed);
     if fullscreen && !was_fullscreen {
         log::info("检测到全屏窗口，隐藏悬浮球并暂停置顶");

@@ -270,6 +270,49 @@ pub fn preview_text(text: &str) -> String {
     out
 }
 
+fn est_char_width(ch: char, font_size: f32) -> f32 {
+    if ch.is_ascii() {
+        match ch {
+            'i' | 'l' | 'I' | '!' | '.' | ',' | ':' | ';' | '|' | '\'' | '`' => font_size * 0.34,
+            'r' | 't' | 'f' | 'j' | '(' | ')' | '[' | ']' | '{' | '}' | '\\' | '/' | '-' | ' ' => {
+                font_size * 0.42
+            }
+            'm' | 'M' | 'w' | 'W' => font_size * 0.90,
+            _ if ch.is_ascii_uppercase() => font_size * 0.70,
+            _ => font_size * 0.58,
+        }
+    } else if ch as u32 >= 0x2E80 {
+        font_size * 1.02
+    } else {
+        font_size * 0.68
+    }
+}
+
+/// 将单行预览摘要按估算宽度硬断为最多 2 行，避免路径等无空格长串在 `:` 后折行导致第一行只剩 `D:`。
+/// 仅影响列表展示，不修改真实剪贴板内容 `entry.text`。
+pub fn hard_wrap_two_lines(summary: &str, max_width_px: f32, font_size: f32) -> String {
+    let limit = (max_width_px - 14.0).max(font_size * 4.0);
+    let mut w = 0.0_f32;
+    let mut split_at = None;
+    for (idx, ch) in summary.char_indices() {
+        let cw = est_char_width(ch, font_size);
+        if w + cw > limit && idx > 0 {
+            split_at = Some(idx);
+            break;
+        }
+        w += cw;
+    }
+    let Some(split) = split_at else {
+        return summary.to_string();
+    };
+    let line1 = summary[..split].trim_end();
+    let line2 = summary[split..].trim_start();
+    if line2.is_empty() {
+        return line1.to_string();
+    }
+    format!("{line1}\n{line2}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

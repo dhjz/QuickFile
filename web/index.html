@@ -591,7 +591,7 @@
             让桌面文件夹，<br>随呼随到、得心应手。
           </h1>
           <p class="hero-sub">
-            <strong>QuickFile（速览文件）</strong> 是一款极致轻量的快捷桌面文件箱——<strong>单文件仅约 3MB，常驻内存小于 10MB</strong>，无 WebView2、无浏览器运行时，把常用目录分组、底部文件暂存区与资源管理器级交互装进一个可置顶的悬浮窗。
+            <strong>QuickFile（速览文件）</strong> 是一款极致轻量的快捷桌面文件箱——<strong>单文件仅约 3MB，常驻内存小于 10MB</strong>，无 WebView2、无浏览器运行时，集成多文件夹分组、底部暂存区、<strong>历史剪贴板</strong>，以及可选的<strong>区域/滚动长截图</strong>、天气卡片与邮箱验证码插件。
           </p>
           <div class="actions">
             <a class="btn btn-primary" href="https://github.com/dhjz/QuickFile/releases" target="_blank" rel="noopener noreferrer">下载 Windows 版</a>
@@ -620,7 +620,7 @@
         </div>
 
         <p class="hero-facts">
-          纯 CPU 渲染 · 单文件便携 · 多文件夹分组 · 底部文件暂存区 · 全局热键 alt+q · 支持开机自启
+          纯 CPU 渲染 · 单文件便携 · 多文件夹分组 · 历史剪贴板 alt+v · 滚动长截图 alt+shift+s · 全局热键 alt+q · 开机自启
         </p>
       </div>
     </section>
@@ -721,6 +721,21 @@
             <h3>位置与偏好自动保存</h3>
             <p>窗口坐标、显示状态、文件夹顺序、排序方式、列表/图标模式及暂存区均自动写入同目录 <code>config.json</code>，重启原样恢复。</p>
           </article>
+          <article class="feature-card">
+            <span class="feature-badge">历史剪贴板</span>
+            <h3>搜索、置顶与压缩存储</h3>
+            <p>支持全局热键 <code>Alt+V</code> 或顶栏按钮呼出，最多记录 500 条文本剪贴板历史，支持关键词搜索、分页浏览、置顶与一键回贴，Deflate 压缩保存至 <code>data/clipboard.bin</code>。</p>
+          </article>
+          <article class="feature-card">
+            <span class="feature-badge">截图插件</span>
+            <h3>区域截图与滚动长截图</h3>
+            <p>可选内置（<code>--features plugins</code>），<code>Alt+Shift+S</code> 呼出：双屏随鼠标切换、窗口吸附、8 向微调、双击复制；支持自动/手动双模式滚动（适配远程桌面）、多格式（PNG / JPG）保存与另存为记忆目录。</p>
+          </article>
+          <article class="feature-card">
+            <span class="feature-badge">悬浮球与插件</span>
+            <h3>右键快捷菜单与扩展</h3>
+            <p>桌面悬浮球右键直达快捷项、固定悬浮球、天气卡片、邮箱验证码与截图（含快捷键提示）；纯净版零额外依赖，插件版按需加载、用完即释放内存。</p>
+          </article>
         </div>
       </div>
     </section>
@@ -765,12 +780,12 @@
             <h3>常用快捷键</h3>
             <div class="kv-list">
               <div class="kv-row"><span>全局显示 / 隐藏窗口</span><span class="kbd">Alt + Q（可配）</span></div>
-              <div class="kv-row"><span>复制选中文件（可粘贴到资源管理器）</span><span class="kbd">Ctrl + C</span></div>
-              <div class="kv-row"><span>复制选中文件路径文本</span><span class="kbd">Ctrl + Shift + C</span></div>
-              <div class="kv-row"><span>粘贴文件到当前目录</span><span class="kbd">Ctrl + V</span></div>
-              <div class="kv-row"><span>重命名选中文件</span><span class="kbd">F2</span></div>
-              <div class="kv-row"><span>删除到回收站 / 彻底删除</span><span class="kbd">Delete / Shift+Delete</span></div>
-              <div class="kv-row"><span>刷新全部文件夹</span><span class="kbd">F5</span></div>
+              <div class="kv-row"><span>呼出独立快捷窗口</span><span class="kbd">Alt + 1（可配）</span></div>
+              <div class="kv-row"><span>呼出历史剪贴板</span><span class="kbd">Alt + V（可配）</span></div>
+              <div class="kv-row"><span>区域 / 滚动长截图（插件版）</span><span class="kbd">Alt + Shift + S</span></div>
+              <div class="kv-row"><span>邮箱验证码浮窗（插件版）</span><span class="kbd">Alt + R</span></div>
+              <div class="kv-row"><span>复制选中文件 / 路径文本</span><span class="kbd">Ctrl+C / Ctrl+Shift+C</span></div>
+              <div class="kv-row"><span>重命名 / 删回收站 / 刷新</span><span class="kbd">F2 / Delete / F5</span></div>
             </div>
           </div>
 

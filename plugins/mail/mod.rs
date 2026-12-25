@@ -24,12 +24,18 @@ pub fn start() -> Option<PluginEntry> {
         if cfg.hotkey.trim().is_empty() { "无" } else { &cfg.hotkey },
         cfg.poll_interval_secs
     ));
+    let hotkey_trim = cfg.hotkey.trim();
+    let label = if hotkey_trim.is_empty() {
+        "显示/隐藏邮箱验证码".into()
+    } else {
+        format!("显示/隐藏邮箱验证码 ({})", crate::hotkey::hint(hotkey_trim))
+    };
     let ctrl = win::spawn(cfg)?;
     let ctrl = std::sync::Arc::new(std::sync::Mutex::new(Some(ctrl)));
     let toggle_ctrl = ctrl.clone();
     let stop_ctrl = ctrl;
     Some(PluginEntry {
-        label: "显示/隐藏邮箱验证码",
+        label,
         toggle: Box::new(move || {
             if let Ok(guard) = toggle_ctrl.lock() {
                 if let Some(c) = guard.as_ref() {

@@ -8,8 +8,12 @@ mod weather;
 #[path = "../plugins/mail/mod.rs"]
 mod mail;
 
+#[cfg(all(windows, feature = "plugin-shot"))]
+#[path = "../plugins/shot/mod.rs"]
+mod shot;
+
 pub struct PluginEntry {
-    pub label: &'static str,
+    pub label: String,
     pub toggle: Box<dyn Fn() + Send + Sync>,
     pub stop: Box<dyn FnOnce() + Send>,
 }
@@ -23,6 +27,10 @@ pub fn start_all() -> Vec<PluginEntry> {
     }
     #[cfg(all(windows, feature = "plugin-mail"))]
     if let Some(p) = mail::start() {
+        list.push(p);
+    }
+    #[cfg(all(windows, feature = "plugin-shot"))]
+    if let Some(p) = shot::start() {
         list.push(p);
     }
     list
