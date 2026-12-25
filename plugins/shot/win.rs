@@ -514,6 +514,10 @@ impl ShotApp {
 
     fn start_select(&mut self) {
         self.cancel_all();
+        unsafe {
+            let _ = KillTimer(Some(self.host), TIMER_TOAST);
+        }
+        UiWindows::hide(self.ui.toast);
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
@@ -741,6 +745,7 @@ impl ShotApp {
             match act {
                 ToolbarAction::AutoScroll => self.start_scroll(sel, true),
                 ToolbarAction::ManualScroll => self.start_scroll(sel, false),
+                ToolbarAction::ScanQr => self.scan_qr_and_close(sel),
                 ToolbarAction::PickFormat => {
                     if let Some(picked) = ui::show_format_menu(self.ui.toolbar, self.cfg.save_format) {
                         self.set_save_format(picked);
@@ -806,6 +811,40 @@ impl ShotApp {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn scan_qr_and_close(&mut self, sel: Rect) {
+        let pixels = match &self.mode {
+            Mode::Select { frozen, .. } => capture::crop_bgra(frozen, self.full, sel),
+            _ => None,
+        };
+        let Some(pixels) = pixels else {
+            self.cancel_all();
+            return;
+        };
+        let results = capture::decode_qr_bgra(&pixels, sel.w as u32, sel.h as u32);
+        self.cancel_all();
+        if results.is_empty() {
+            self.show_toast("未识别到二维码", "请确认选区包含清晰的二维码", false);
+            return;
+        }
+        let joined = results.join("\n");
+        if crate::win::set_clipboard_text(&joined) {
+            let title = if results.len() == 1 {
+                "已识别二维码并复制".to_string()
+            } else {
+                format!("已识别 {} 个二维码并复制", results.len())
+            };
+            let first = &results[0];
+            let preview: String = if first.chars().count() > 28 {
+                format!("{}...", first.chars().take(28).collect::<String>())
+            } else {
+                first.clone()
+            };
+            self.show_toast(&title, &preview, true);
+        } else {
+            self.show_toast("复制失败", "剪贴板写入失败", false);
         }
     }
 

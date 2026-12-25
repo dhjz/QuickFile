@@ -572,3 +572,27 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
     }
     BOOL(1)
 }
+
+/// 在 top-down 不透明 BGRA 像素缓冲区中识别所有二维码（全程内存运算，支持同时识别多个）。
+pub fn decode_qr_bgra(pixels: &[u8], w: u32, h: u32) -> Vec<String> {
+    let w_us = w as usize;
+    let h_us = h as usize;
+    if w_us == 0 || h_us == 0 || pixels.len() < w_us * h_us * 4 {
+        return Vec::new();
+    }
+    let mut gray = Vec::with_capacity(w_us * h_us);
+    for px in pixels.chunks_exact(4).take(w_us * h_us) {
+        let luma = ((77 * px[2] as u32 + 150 * px[1] as u32 + 29 * px[0] as u32) >> 8) as u8;
+        gray.push(luma);
+    }
+    let mut img = rqrr::PreparedImage::prepare_from_greyscale(w_us, h_us, |x, y| gray[y * w_us + x]);
+    let mut results = Vec::new();
+    for grid in img.detect_grids() {
+        if let Ok((_meta, content)) = grid.decode()
+            && !content.is_empty()
+        {
+            results.push(content);
+        }
+    }
+    results
+}

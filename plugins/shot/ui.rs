@@ -113,6 +113,7 @@ pub enum Handle {
 pub enum ToolbarAction {
     AutoScroll,
     ManualScroll,
+    ScanQr,
     PickFormat,
     Save,
     SaveAs,
@@ -137,7 +138,7 @@ pub enum PreviewBarAction {
 }
 
 // 逻辑尺寸（实际物理尺寸会乘以显示器 DPI scale）
-pub const TOOLBAR_LOG_W: f32 = 640.0;
+pub const TOOLBAR_LOG_W: f32 = 740.0;
 pub const TOOLBAR_LOG_H: f32 = 52.0;
 pub const SCROLL_BAR_LOG_W: f32 = 600.0;
 pub const SCROLL_BAR_LOG_H: f32 = 62.0;
@@ -439,6 +440,9 @@ impl App for ToolbarApp {
                     if ui.button("手动滚动").icon(IconName::ChevronDown).clicked() {
                         self.clicked = Some(ToolbarAction::ManualScroll);
                     }
+                    if ui.button("二维码").icon(IconName::Modules).clicked() {
+                        self.clicked = Some(ToolbarAction::ScanQr);
+                    }
                     if ui.button(fmt_label).clicked() {
                         self.clicked = Some(ToolbarAction::PickFormat);
                     }
@@ -701,7 +705,6 @@ impl UiWindows {
                 None,
             )
             .ok()?;
-            let _ = SetWindowDisplayAffinity(toolbar, WDA_EXCLUDEFROMCAPTURE);
 
             let scroll_bar = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -736,7 +739,6 @@ impl UiWindows {
                 None,
             )
             .ok()?;
-            let _ = SetWindowDisplayAffinity(preview, WDA_EXCLUDEFROMCAPTURE);
 
             let preview_bar = CreateWindowExW(
                 Default::default(),
@@ -769,7 +771,6 @@ impl UiWindows {
                 None,
             )
             .ok()?;
-            let _ = SetWindowDisplayAffinity(toast, WDA_EXCLUDEFROMCAPTURE);
 
             Some(Self { overlay, toolbar, scroll_bar, preview, preview_bar, toast, dib: None })
         }
