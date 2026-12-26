@@ -1833,6 +1833,12 @@ impl FilesApp {
                         if !info.notes.trim().is_empty() {
                             ui.text(info.notes.trim()).text_sm();
                         }
+                        if !info.commit.trim().is_empty() {
+                            ui.text(format!("最新提交：{}", info.commit.trim()))
+                                .text_sm()
+                                .muted()
+                                .line_clamp(3);
+                        }
                         ui.text("点击「立即更新」后将下载并覆盖程序文件（保留本地 config.toml 与 config-plugins.toml），完成后自动重启。")
                             .text_sm()
                             .muted();

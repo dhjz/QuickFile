@@ -71,12 +71,18 @@ jobs:
             $notes = "QuickFile $ver"
           }
 
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $commit = (git log -1 --format="%h %s" | Out-String).Trim()
+
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "has_custom_notes=$($hasCustomNotes.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           $notesFile = Join-Path $env:RUNNER_TEMP "release_notes.txt"
           [System.IO.File]::WriteAllText($notesFile, $notes, (New-Object System.Text.UTF8Encoding($false)))
           "notes_file=$notesFile" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $commitFile = Join-Path $env:RUNNER_TEMP "latest_commit.txt"
+          [System.IO.File]::WriteAllText($commitFile, $commit, (New-Object System.Text.UTF8Encoding($false)))
+          "commit_file=$commitFile" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Run tests
         shell: pwsh
@@ -90,6 +96,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $ver = "${{ steps.meta.outputs.version }}"
           $notes = [System.IO.File]::ReadAllText("${{ steps.meta.outputs.notes_file }}", [System.Text.Encoding]::UTF8).Trim()
+          $commit = [System.IO.File]::ReadAllText("${{ steps.meta.outputs.commit_file }}", [System.Text.Encoding]::UTF8).Trim()
           $repo = "${{ github.repository }}"
 
           New-Item -ItemType Directory -Force -Path dist | Out-Null
@@ -107,6 +114,7 @@ jobs:
           $manifest = [ordered]@{
             version = $ver
             notes = $notes
+            commit = $commit
             packages = [ordered]@{
               standard = [ordered]@{
                 name = "QuickFile.$ver.win_x64.zip"

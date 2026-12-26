@@ -7,7 +7,7 @@ if not defined RUSTUP_HOME set "RUSTUP_HOME=D:\rust\.rustup"
 if not defined CARGO_HOME set "CARGO_HOME=D:\rust\.cargo"
 set "PATH=%CARGO_HOME%\bin;%CARGO_HOME%\..\w64devkit\bin;%PATH%"
 
-set "VER=1.2.1"
+set "VER=1.2.2"
 for /f "tokens=3 delims= " %%v in ('findstr /r /c:"^version = " "%~dp0Cargo.toml"') do (
     set "VER=%%~v"
     goto :got_ver
@@ -104,7 +104,7 @@ set "PKG_PATH=%~3"
 set "MANIFEST=%~dp0dist\latest.json"
 set "NOTES_FILE=%~dp0dist\release_notes.txt"
 echo [QuickFile] Updating "!MANIFEST!" (%CH%)...
-powershell -NoProfile -Command "$mPath='%MANIFEST%'; $nPath='%NOTES_FILE%'; $ver='%VER%'; $ch='%CH%'; $name='%PKG_NAME%'; $size=(Get-Item '%PKG_PATH%').Length; $notes=\"QuickFile $ver\"; if(Test-Path $nPath){ $notes=(Get-Content $nPath -Raw -Encoding UTF8).Trim() }; $data=$null; if(Test-Path $mPath){ try{ $raw=Get-Content $mPath -Raw -Encoding UTF8 | ConvertFrom-Json; if($raw.version -eq $ver){ $data=$raw } } catch{} }; $pkgs=@{}; if($data -and $data.packages){ foreach($p in $data.packages.PSObject.Properties){ $pkgs[$p.Name]=$p.Value } }; $pkgs[$ch]=[ordered]@{ name=$name; url=\"https://github.com/dhjz/QuickFile/releases/latest/download/$name\"; size=[int64]$size }; $out=[ordered]@{ version=$ver; notes=$notes; packages=$pkgs }; $json=$out | ConvertTo-Json -Depth 4; [System.IO.File]::WriteAllText($mPath, $json, (New-Object System.Text.UTF8Encoding($false)))"
+powershell -NoProfile -Command "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $mPath='%MANIFEST%'; $nPath='%NOTES_FILE%'; $ver='%VER%'; $ch='%CH%'; $name='%PKG_NAME%'; $size=(Get-Item '%PKG_PATH%').Length; $notes=\"QuickFile $ver\"; if(Test-Path $nPath){ $notes=(Get-Content $nPath -Raw -Encoding UTF8).Trim() }; $commit=''; try{ $commit=(git log -1 --format='%%h %%s' 2>$null | Out-String).Trim() } catch{}; $data=$null; if(Test-Path $mPath){ try{ $raw=Get-Content $mPath -Raw -Encoding UTF8 | ConvertFrom-Json; if($raw.version -eq $ver){ $data=$raw } } catch{} }; $pkgs=@{}; if($data -and $data.packages){ foreach($p in $data.packages.PSObject.Properties){ $pkgs[$p.Name]=$p.Value } }; $pkgs[$ch]=[ordered]@{ name=$name; url=\"https://github.com/dhjz/QuickFile/releases/latest/download/$name\"; size=[int64]$size }; $out=[ordered]@{ version=$ver; notes=$notes; commit=$commit; packages=$pkgs }; $json=$out | ConvertTo-Json -Depth 4; [System.IO.File]::WriteAllText($mPath, $json, (New-Object System.Text.UTF8Encoding($false)))"
 exit /b %errorlevel%
 
 :fail

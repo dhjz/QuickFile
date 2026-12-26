@@ -60,6 +60,8 @@ pub struct LatestManifest {
     #[serde(default)]
     pub notes: String,
     #[serde(default)]
+    pub commit: String,
+    #[serde(default)]
     pub packages: BTreeMap<String, PackageInfo>,
 }
 
@@ -68,6 +70,7 @@ pub struct UpdateInfo {
     pub current: String,
     pub latest: String,
     pub notes: String,
+    pub commit: String,
     pub package_name: String,
     pub download_url: String,
     pub size: u64,
@@ -215,6 +218,7 @@ pub fn check_update(mirror: &str) -> Result<CheckResult, String> {
         current,
         latest: manifest.version,
         notes: manifest.notes,
+        commit: manifest.commit,
         package_name: pkg.name.clone(),
         download_url,
         size: pkg.size,
