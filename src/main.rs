@@ -1,12 +1,14 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod ball_tools;
 mod clipboard;
 mod config;
 mod create;
 mod explorer_up;
 mod fs;
 mod hotkey;
+mod http_server;
 mod log;
 mod monitor_desktop;
 mod plugins;

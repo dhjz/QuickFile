@@ -25,6 +25,9 @@ const QUICK_TITLE: &str = "QuickFileQuick";
 static CLIPBOARD: OnceLock<Window> = OnceLock::new();
 fn clipboard_window() -> Window { *CLIPBOARD.get_or_init(|| Window::named("clipboard")) }
 const CLIPBOARD_TITLE: &str = "QuickFileClipboard";
+static BALL_TOOL: OnceLock<Window> = OnceLock::new();
+fn ball_tool_window() -> Window { *BALL_TOOL.get_or_init(|| Window::named("ball-tool")) }
+const BALL_TOOL_TITLE: &str = "QuickFileBallTool";
 
 /// 判断 `dest_parent` 是否就是 `src` 本身或其子目录（防止把文件夹拖进自身造成无限递归）。
 fn is_same_or_subpath(src: &std::path::Path, dest_parent: &std::path::Path) -> bool {
@@ -194,6 +197,8 @@ pub(crate) enum TrayClick {
     OpenProgramDir,
     CheckUpdate,
     Plugin(usize),
+    HttpServer(u16),
+    StopAllHttpServers,
     Quit,
 }
 
@@ -281,6 +286,42 @@ enum UpdateStage {
     Downloading { downloaded: u64, total: u64 },
     Extracting,
     Error(String),
+}
+
+enum BallToolView {
+    Menu { paths: Vec<String> },
+    Hashes {
+        name: String,
+        md5: Option<Result<String, String>>,
+        sha256: Option<Result<String, String>>,
+    },
+    Lockers {
+        name: String,
+        path: PathBuf,
+        result: Result<Vec<crate::ball_tools::LockInfo>, String>,
+    },
+    Ports {
+        name: String,
+        path: PathBuf,
+        result: Result<Vec<crate::ball_tools::PortEntry>, String>,
+    },
+    #[cfg(all(windows, feature = "plugin-shot"))]
+    QrDecode {
+        name: String,
+        result: Result<Vec<String>, String>,
+    },
+    HttpServer {
+        port: u16,
+        root: String,
+        ips: Vec<String>,
+        qr: Option<(cpui::Bitmap, u32, u32, Vec<u8>)>,
+    },
+}
+
+enum ClipPreview {
+    Color(crate::clipboard::ColorValue, cpui::Bitmap),
+    Base64 { title: &'static str, text: String },
+    Qr { bmp: cpui::Bitmap, w: u32, h: u32, rgba: Vec<u8> },
 }
 
 pub struct FilesApp {
@@ -382,7 +423,18 @@ pub struct FilesApp {
     clip_page: usize,
     clip_hover: Option<usize>,
     clip_confirm_clear: bool,
+    clip_preview: Option<ClipPreview>,
+    clip_notice: Option<(String, Instant)>,
     pending_toggle_clipboard: bool,
+    ball_tool_open: bool,
+    ball_tool_opened_at: Instant,
+    ball_tool_was_focused: bool,
+    ball_tool_styled: bool,
+    ball_tool_view: Option<BallToolView>,
+    ball_tool_notice: Option<(String, Instant)>,
+    ball_tool_hover: Option<usize>,
+    ball_hash_rx: Option<std::sync::mpsc::Receiver<(Result<String, String>, Result<String, String>)>>,
+    pending_open_http: Option<u16>,
     ball_synced: bool,
     #[cfg(windows)]
     native: Option<Native>,
@@ -504,7 +556,18 @@ impl FilesApp {
             clip_page: 0,
             clip_hover: None,
             clip_confirm_clear: false,
+            clip_preview: None,
+            clip_notice: None,
             pending_toggle_clipboard: false,
+            ball_tool_open: false,
+            ball_tool_opened_at: Instant::now(),
+            ball_tool_was_focused: false,
+            ball_tool_styled: false,
+            ball_tool_view: None,
+            ball_tool_notice: None,
+            ball_tool_hover: None,
+            ball_hash_rx: None,
+            pending_open_http: None,
             ball_synced: false,
             #[cfg(windows)]
             native: None,
@@ -3041,8 +3104,10 @@ impl FilesApp {
             (count as f32 * 28.0).max(32.0)
         };
         let raw_h = if from_ball {
+            let http_count = crate::http_server::list().len();
+            let http_h = if http_count > 0 { 9.0 + (http_count + 1) as f32 * 28.0 } else { 0.0 };
             let extra_rows = 2 + self.plugins.len(); // 固定悬浮球 + 已启用插件 + 退出
-            list_h + 13.0 + (extra_rows as f32 * 28.0) + 12.0
+            list_h + 13.0 + (extra_rows as f32 * 28.0) + http_h + 12.0
         } else {
             list_h + 12.0
         };
@@ -3124,6 +3189,8 @@ impl FilesApp {
         let mut next_hover: Option<usize> = None;
         let mut toggle_pin = false;
         let mut toggle_plugin: Option<usize> = None;
+        let mut open_http_port: Option<u16> = None;
+        let mut stop_all_http = false;
         let mut quit_clicked = false;
         let divider_col = if dark { Color::hex(0x2f3542) } else { Color::hex(0xe5e7eb) };
         let plugin_labels: Vec<String> = self.plugins.iter().map(|p| p.label.clone()).collect();
@@ -3246,6 +3313,59 @@ impl FilesApp {
                     }
                 }
 
+                let http_servers = crate::http_server::list();
+                if !http_servers.is_empty() {
+                    ui.container(cpui::Style::row().w_fill().py(4).px(4)).children(|ui| {
+                        ui.container(cpui::Style::row().w_fill().h(1.0).bg(divider_col));
+                    });
+                    for (idx, srv) in http_servers.iter().enumerate() {
+                        let hover_id = base_idx + 500 + idx;
+                        let hovered = self.quick_win_hover == Some(hover_id);
+                        let (_, resp) = ui.container(
+                            cpui::Style::row()
+                                .w_fill()
+                                .px(6)
+                                .py(5)
+                                .gap(6)
+                                .items_center()
+                                .rounded(4)
+                                .when(hovered, |s| s.bg(hover_bg)),
+                        )
+                        .children_with_response(|ui| {
+                            ui.icon(IconName::ExternalLink).size(14).text_color(Color::hex(0x2563eb));
+                            ui.text(format!("HTTP 服务: {}", srv.port)).text_size(12.5);
+                        });
+                        if resp.hovered() {
+                            next_hover = Some(hover_id);
+                        }
+                        if resp.clicked() {
+                            open_http_port = Some(srv.port);
+                        }
+                    }
+                    let stop_id = base_idx + 900;
+                    let stop_hovered = self.quick_win_hover == Some(stop_id);
+                    let (_, stop_resp) = ui.container(
+                        cpui::Style::row()
+                            .w_fill()
+                            .px(6)
+                            .py(5)
+                            .gap(6)
+                            .items_center()
+                            .rounded(4)
+                            .when(stop_hovered, |s| s.bg(hover_bg)),
+                    )
+                    .children_with_response(|ui| {
+                        ui.icon(IconName::Close).size(14).text_color(Color::hex(0xef4444));
+                        ui.text("停止所有 HTTP 服务").text_size(12.5);
+                    });
+                    if stop_resp.hovered() {
+                        next_hover = Some(stop_id);
+                    }
+                    if stop_resp.clicked() {
+                        stop_all_http = true;
+                    }
+                }
+
                 let quit_id = base_idx + 1 + plugin_labels.len();
                 let quit_hovered = self.quick_win_hover == Some(quit_id);
                 let (_, quit_resp) = ui.container(
@@ -3300,6 +3420,22 @@ impl FilesApp {
             self.quick_win_open = false;
             return;
         }
+        if stop_all_http {
+            let n = crate::http_server::stop_all();
+            self.set_status(format!("已停止 {n} 个 HTTP 服务"));
+            ui.hide_window();
+            self.quick_win_open = false;
+            return;
+        }
+        if let Some(port) = open_http_port {
+            ui.hide_window();
+            self.quick_win_open = false;
+            self.pending_open_http = Some(port);
+            if let Some(w) = &self.waker {
+                w.wake();
+            }
+            return;
+        }
         if let Some(idx) = toggle_plugin {
             if let Some(p) = self.plugins.get(idx) {
                 (p.toggle)();
@@ -3334,7 +3470,7 @@ impl FilesApp {
         let (cx, cy, wl, wt, wr, wb) = (200.0_f32, 200.0_f32, 0.0_f32, 0.0_f32, 1920.0_f32, 1080.0_f32);
 
         let width = 360.0_f32;
-        let height = 460.0_f32.min(((wb - wt) * 0.8).max(200.0));
+        let height = 510.0_f32.min(((wb - wt) * 0.85).max(200.0));
         let mut x = cx + 8.0;
         let mut y = cy + 8.0;
         if x + width > wr - 4.0 {
@@ -3374,6 +3510,8 @@ impl FilesApp {
         self.clip_win_was_focused = false;
         self.clip_hover = None;
         self.clip_page = 0;
+        self.clip_preview = None;
+        self.clip_notice = None;
     }
 
     fn clipboard_window_ui(&mut self, ui: &mut Ui<'_>) {
@@ -3388,10 +3526,14 @@ impl FilesApp {
             ui.hide_window();
             self.clip_win_open = false;
             self.clip_confirm_clear = false;
+            self.clip_preview = None;
+            self.clip_notice = None;
             return;
         }
         if ui.shortcut_pressed(Shortcut::new(Key::Escape)) {
-            if self.clip_confirm_clear {
+            if self.clip_preview.is_some() {
+                self.clip_preview = None;
+            } else if self.clip_confirm_clear {
                 self.clip_confirm_clear = false;
             } else {
                 ui.hide_window();
@@ -3402,15 +3544,26 @@ impl FilesApp {
 
         let dark = self.is_dark();
         let bg = if dark { Color::hex(0x1e222a) } else { Color::hex(0xffffff) };
+        let card_bg = if dark { Color::hex(0x252a34) } else { Color::hex(0xf8fafc) };
         let border = if dark { Color::hex(0x333945) } else { Color::hex(0xe2e8f0) };
         let hover_bg = if dark { Color::hex(0x2a2f3a) } else { Color::hex(0xf1f5f9) };
         let pin_col = if dark { Color::hex(0xfbbf24) } else { Color::hex(0xd97706) };
+        let accent_col = if dark { Color::hex(0x60a5fa) } else { Color::hex(0x2563eb) };
+
+        if let Some((_, at)) = &self.clip_notice {
+            if at.elapsed() > Duration::from_secs(3) {
+                self.clip_notice = None;
+            }
+        }
 
         let mut pick_idx: Option<usize> = None;
         let mut toggle_pin_idx: Option<usize> = None;
         let mut remove_idx: Option<usize> = None;
         let mut clear_all = false;
         let mut next_hover: Option<usize> = None;
+        let mut open_preview: Option<ClipPreview> = None;
+        let mut close_preview = false;
+        let mut set_notice: Option<String> = None;
 
         ui.container(
             cpui::Style::column()
@@ -3430,6 +3583,7 @@ impl FilesApp {
                     .changed();
                 if changed {
                     self.clip_page = 0;
+                    self.clip_preview = None;
                 }
                 if !self.clip_query.is_empty()
                     && ui.button("").icon(IconName::Close).icon_only().small()
@@ -3450,6 +3604,116 @@ impl FilesApp {
                     self.clip_confirm_clear = true;
                 }
             });
+
+            if let Some(preview) = self.clip_preview.as_ref() {
+                ui.container(
+                    cpui::Style::column()
+                        .w_fill()
+                        .h_fill()
+                        .bg(card_bg)
+                        .border(1.0, border)
+                        .rounded(6)
+                        .p(10)
+                        .gap(10),
+                )
+                .children(|ui| {
+                    let title = match preview {
+                        ClipPreview::Color(..) => "颜色预览",
+                        ClipPreview::Base64 { title, .. } => *title,
+                        ClipPreview::Qr { .. } => "二维码预览",
+                    };
+                    ui.row().w_fill().items_center().children(|ui| {
+                        ui.text(title).text_size(13.0);
+                        ui.spacer();
+                        if ui.button("").icon(IconName::Close).icon_only().small()
+                            .tooltip("关闭预览 (Esc)").clicked()
+                        {
+                            close_preview = true;
+                        }
+                    });
+                    match preview {
+                        ClipPreview::Color(color, bmp) => {
+                            let hex = color.hex();
+                            let rgb = color.rgb_str();
+                            let rgba = color.rgba_str();
+                            ui.row().w_fill().justify_center().py(10).children(|ui| {
+                                ui.image(bmp).w(100).h(100);
+                            });
+                            ui.column().w_fill().gap(6).children(|ui| {
+                                for (label, val) in [("HEX", hex), ("RGB", rgb), ("RGBA", rgba)] {
+                                    ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                        ui.text(format!("{label}:")).text_size(12.0).muted().w(Sizing::Fixed(38.0));
+                                        ui.text(&val).text_size(12.0).w_fill();
+                                        if ui.button("复制").small().clicked() {
+                                            #[cfg(windows)]
+                                            win::set_clipboard_text(&val);
+                                            set_notice = Some(format!("已复制 {val}"));
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                        ClipPreview::Base64 { text, .. } => {
+                            ui.scroll().fill().children(|ui| {
+                                ui.container(
+                                    cpui::Style::column()
+                                        .w_fill()
+                                        .bg(bg)
+                                        .border(1.0, border)
+                                        .rounded(4)
+                                        .p(8),
+                                )
+                                .children(|ui| {
+                                    let wrap_w = (ui.window_size().0 - 52.0).max(160.0);
+                                    let display = crate::clipboard::wrap_for_width(text, wrap_w, 12.0);
+                                    ui.text(&display).text_size(12.0).w_fill();
+                                });
+                            });
+                            ui.row().w_fill().justify_end().children(|ui| {
+                                if ui.button("复制结果").small().primary().clicked() {
+                                    #[cfg(windows)]
+                                    win::set_clipboard_text(text);
+                                    set_notice = Some("已复制结果".to_string());
+                                }
+                            });
+                        }
+                        ClipPreview::Qr { bmp, w, h, rgba } => {
+                            let show_sz = (*w).min(240) as f32;
+                            ui.row().w_fill().justify_center().py(8).children(|ui| {
+                                ui.image(bmp).w(show_sz).h(show_sz);
+                            });
+                            ui.row().w_fill().justify_center().gap(8).children(|ui| {
+                                if ui.button("复制图片").small().primary().clicked() {
+                                    #[cfg(windows)]
+                                    let ok = win::set_clipboard_rgba(*w, *h, rgba);
+                                    #[cfg(not(windows))]
+                                    let ok = false;
+                                    set_notice = Some(if ok {
+                                        "已复制二维码到剪贴板".to_string()
+                                    } else {
+                                        "复制失败".to_string()
+                                    });
+                                }
+                                if ui.button("保存 PNG").small().clicked() {
+                                    match crate::clipboard::save_qr_png(*w, *h, rgba) {
+                                        Ok(path) => {
+                                            let name = path.file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                                            set_notice = Some(format!("已保存桌面: {name}"));
+                                        }
+                                        Err(e) => set_notice = Some(format!("保存失败: {e}")),
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    if let Some((msg, _)) = &self.clip_notice {
+                        ui.text(msg).text_size(11.0).text_color(accent_col);
+                    }
+                });
+                return;
+            }
 
             let q = self.clip_query.trim().to_ascii_lowercase();
             let filtered: Vec<usize> = self.clipboard.items
@@ -3481,13 +3745,32 @@ impl FilesApp {
                     });
                     return;
                 }
-                let body_w = (ui.window_size().0 - 102.0).max(140.0);
+                let base_body_w = (ui.window_size().0 - 134.0).max(110.0);
                 for &idx in &filtered[start..end] {
                     let entry = &self.clipboard.items[idx];
                     let raw_summary = crate::clipboard::preview_text(&entry.text);
                     let hovered = self.clip_hover == Some(idx);
-                    let text_w = if entry.pinned { (body_w - 18.0).max(80.0) } else { body_w };
-                    let summary = crate::clipboard::hard_wrap_two_lines(&raw_summary, text_w, 13.0);
+                    let ts_line = crate::clipboard::parse_timestamp_local(&entry.text);
+                    let color_val = crate::clipboard::parse_color(&entry.text);
+                    let b64_decoded = if ts_line.is_none() && color_val.is_none() && entry.text.len() <= 16_384 {
+                        crate::clipboard::base64_decode_utf8(&entry.text)
+                    } else {
+                        None
+                    };
+                    let show_hover_decode = hovered && b64_decoded.is_some();
+                    let body_w = if show_hover_decode {
+                        (base_body_w - 40.0).max(80.0)
+                    } else {
+                        base_body_w
+                    };
+                    let prefix_w = (if entry.pinned { 18.0 } else { 0.0 })
+                        + (if color_val.is_some() { 20.0 } else { 0.0 });
+                    let text_w = (body_w - prefix_w).max(64.0);
+                    let summary = if ts_line.is_some() {
+                        raw_summary
+                    } else {
+                        crate::clipboard::hard_wrap_two_lines(&raw_summary, text_w, 13.0)
+                    };
                     let (_, resp) = ui.container(
                         cpui::Style::row()
                             .w_fill()
@@ -3506,13 +3789,53 @@ impl FilesApp {
                             if entry.pinned {
                                 ui.text("★").text_size(12.0).text_color(pin_col);
                             }
-                            ui.text(&summary)
-                                .text_size(13.0)
-                                .line_clamp(2)
-                                .w(Sizing::Fixed(text_w));
+                            if let Some(cv) = color_val {
+                                let (br, bgc, bb) = if dark { (30.0_f32, 34.0_f32, 42.0_f32) } else { (255.0_f32, 255.0_f32, 255.0_f32) };
+                                let af = f32::from(cv.a) / 255.0;
+                                let r = (f32::from(cv.r) * af + br * (1.0 - af)).round() as u32;
+                                let g = (f32::from(cv.g) * af + bgc * (1.0 - af)).round() as u32;
+                                let b = (f32::from(cv.b) * af + bb * (1.0 - af)).round() as u32;
+                                let swatch_col = Color::hex((r << 16) | (g << 8) | b);
+                                let (_, sw_resp) = ui.container(
+                                    cpui::Style::row()
+                                        .w(14)
+                                        .h(14)
+                                        .rounded(3)
+                                        .bg(swatch_col)
+                                        .border(1.0, border),
+                                )
+                                .children_with_response(|_| {});
+                                if sw_resp.clicked() {
+                                    let (w, h, rgba) = cv.swatch_rgba(100, 12.0);
+                                    if let Some(bmp) = cpui::Bitmap::from_rgba(w, h, rgba) {
+                                        open_preview = Some(ClipPreview::Color(cv, bmp));
+                                    }
+                                }
+                            }
+                            if let Some(ts_str) = &ts_line {
+                                ui.column().w(Sizing::Fixed(text_w)).gap(1).children(|ui| {
+                                    ui.text(&summary).text_size(13.0);
+                                    ui.text(ts_str).text_size(11.0).text_color(accent_col);
+                                });
+                            } else {
+                                ui.text(&summary)
+                                    .text_size(13.0)
+                                    .line_clamp(2)
+                                    .w(Sizing::Fixed(text_w));
+                            }
                         });
-                        if body_resp.clicked() {
+                        if body_resp.clicked() && open_preview.is_none() {
                             pick_idx = Some(idx);
+                        }
+                        if show_hover_decode {
+                            if let Some(dec) = &b64_decoded {
+                                if ui.button("解码").small().clicked() {
+                                    open_preview = Some(ClipPreview::Base64 {
+                                        title: "Base64 解码结果",
+                                        text: dec.clone(),
+                                    });
+                                }
+                            }
                         }
                         let pin_btn = ui.button("")
                             .icon(IconName::Pin)
@@ -3528,6 +3851,45 @@ impl FilesApp {
                         {
                             remove_idx = Some(idx);
                         }
+                        let more_resp = ui.button("⋯").small().tooltip("更多操作").response();
+                        ui.dropdown_menu(&more_resp).align(cpui::Align::End).children(|ui| {
+                            if let Some(cv) = color_val {
+                                if ui.menu_item("颜色预览").clicked() {
+                                    let (w, h, rgba) = cv.swatch_rgba(100, 12.0);
+                                    if let Some(bmp) = cpui::Bitmap::from_rgba(w, h, rgba) {
+                                        open_preview = Some(ClipPreview::Color(cv, bmp));
+                                    }
+                                }
+                            }
+                            if let Some(dec) = &b64_decoded {
+                                if ui.menu_item("Base64 解码").clicked() {
+                                    open_preview = Some(ClipPreview::Base64 {
+                                        title: "Base64 解码结果",
+                                        text: dec.clone(),
+                                    });
+                                }
+                            }
+                            if ui.menu_item("Base64 编码").clicked() {
+                                open_preview = Some(ClipPreview::Base64 {
+                                    title: "Base64 编码结果",
+                                    text: crate::clipboard::base64_encode(entry.text.as_bytes()),
+                                });
+                            }
+                            if ui.menu_item("生成二维码").clicked() {
+                                if let Some((w, h, rgba)) = crate::clipboard::qr_rgba(&entry.text, 240) {
+                                    if let Some(bmp) = cpui::Bitmap::from_rgba(w, h, rgba.clone()) {
+                                        open_preview = Some(ClipPreview::Qr { bmp, w, h, rgba });
+                                    }
+                                } else {
+                                    set_notice = Some("内容过长，无法生成二维码".to_string());
+                                }
+                            }
+                            if ui.menu_item("字符统计").clicked() {
+                                let total_chars = entry.text.chars().count();
+                                let non_ws = entry.text.chars().filter(|c| !c.is_whitespace()).count();
+                                set_notice = Some(format!("共 {total_chars} 字符（非空白 {non_ws}）"));
+                            }
+                        });
                     });
                     if resp.hovered() {
                         next_hover = Some(idx);
@@ -3537,11 +3899,15 @@ impl FilesApp {
 
             // 底部：总数、磁盘占用与分页控制
             ui.row().gap(6).items_center().w_fill().children(|ui| {
-                ui.text(format!(
-                    "共 {} 条 · {}",
-                    total,
-                    crate::clipboard::format_bytes(self.clipboard.disk_bytes)
-                )).text_size(11.0).muted();
+                if let Some((msg, _)) = &self.clip_notice {
+                    ui.text(msg).text_size(11.0).text_color(accent_col);
+                } else {
+                    ui.text(format!(
+                        "共 {} 条 · {}",
+                        total,
+                        crate::clipboard::format_bytes(self.clipboard.disk_bytes)
+                    )).text_size(11.0).muted();
+                }
                 ui.spacer();
                 if total_pages > 1 {
                     if ui.button("上一页").small().clicked() && self.clip_page > 0 {
@@ -3555,10 +3921,20 @@ impl FilesApp {
             });
         });
         self.clip_hover = next_hover;
+        if close_preview {
+            self.clip_preview = None;
+        } else if let Some(p) = open_preview {
+            self.clip_preview = Some(p);
+            self.clip_notice = None;
+        }
+        if let Some(msg) = set_notice {
+            self.clip_notice = Some((msg, Instant::now()));
+        }
 
         if clear_all {
             self.clipboard.clear();
             self.clip_page = 0;
+            self.clip_preview = None;
         } else if let Some(idx) = toggle_pin_idx {
             self.clipboard.toggle_pin(idx);
         } else if let Some(idx) = remove_idx {
@@ -3569,6 +3945,587 @@ impl FilesApp {
                 win::set_clipboard_text(&entry.text);
                 ui.hide_window();
                 self.clip_win_open = false;
+            }
+        }
+    }
+
+    fn clamp_tool_pos(width: f32, height: f32, bottom_right: bool) -> (f32, f32, f32) {
+        #[cfg(windows)]
+        let (cx, cy, wl, wt, wr, wb) = win::cursor_and_work_area(None);
+        #[cfg(not(windows))]
+        let (cx, cy, wl, wt, wr, wb) = (200.0_f32, 200.0_f32, 0.0_f32, 0.0_f32, 1920.0_f32, 1080.0_f32);
+
+        let height = height.min(((wb - wt) * 0.85).max(120.0));
+        let (mut x, mut y) = if bottom_right {
+            (wr - width - 16.0, wb - height - 12.0)
+        } else {
+            let mut x = cx + 10.0;
+            let mut y = cy + 10.0;
+            if x + width > wr - 4.0 {
+                x = (cx - width - 10.0).max(wl + 4.0);
+            }
+            if y + height > wb - 4.0 {
+                y = (cy - height - 10.0).max(wt + 4.0);
+            }
+            (x, y)
+        };
+        x = x.clamp(wl + 4.0, (wr - width - 4.0).max(wl + 4.0));
+        y = y.clamp(wt + 4.0, (wb - height - 4.0).max(wt + 4.0));
+        (x, y, height)
+    }
+
+    fn show_ball_tool_window(&mut self, app: &mut AppControl, width: f32, height: f32, bottom_right: bool) {
+        let (x, y, height) = Self::clamp_tool_pos(width, height, bottom_right);
+
+        if app.windows().contains(&ball_tool_window()) {
+            #[cfg(windows)]
+            let _ = win::show_quick_window(BALL_TOOL_TITLE, x, y, width, height);
+            app.show_window(ball_tool_window());
+            app.focus_window(ball_tool_window());
+        } else {
+            let dark = self.is_dark();
+            let options = Options::new(BALL_TOOL_TITLE)
+                .size(width, height)
+                .position(x, y)
+                .decorations(false)
+                .resizable(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .appearance(if dark { Appearance::Dark } else { Appearance::Light })
+                .icon(icon())
+                .app_id("QuickFile")
+                .theme(base_theme(self.cfg.font_size_px(), dark))
+                .text_scale(TextScale::Fixed(1.0));
+            app.open_window(ball_tool_window(), options);
+            app.focus_window(ball_tool_window());
+            self.ball_tool_styled = false;
+        }
+        self.ball_tool_open = true;
+        self.ball_tool_opened_at = Instant::now();
+        self.ball_tool_was_focused = false;
+        self.ball_tool_hover = None;
+        self.ball_tool_notice = None;
+    }
+
+    fn open_ball_drop_menu(&mut self, app: &mut AppControl, paths: Vec<String>) {
+        let single_file = paths.len() == 1 && std::path::Path::new(&paths[0]).is_file();
+        let single_exe = single_file && crate::ball_tools::is_exe_path(std::path::Path::new(&paths[0]));
+        #[cfg(all(windows, feature = "plugin-shot"))]
+        let single_img = single_file && crate::ball_tools::is_image_path(std::path::Path::new(&paths[0]));
+        #[cfg(not(all(windows, feature = "plugin-shot")))]
+        let single_img = false;
+
+        let rows = 1 // HTTP 静态服务
+            + usize::from(paths.len() == 1) // 查询占用进程
+            + usize::from(single_file) // MD5 / SHA-256
+            + usize::from(single_exe) // 查询程序端口
+            + usize::from(single_img); // 识别二维码
+        let h = 44.0 + rows.max(1) as f32 * 30.0 + 12.0;
+        self.ball_tool_view = Some(BallToolView::Menu { paths });
+        self.show_ball_tool_window(app, 250.0, h, false);
+    }
+
+    fn open_http_server_window(&mut self, app: &mut AppControl, port: u16) {
+        let Some(info) = crate::http_server::get(port) else {
+            return;
+        };
+        let ips = crate::http_server::detect_all_ips();
+        let primary_host = ips.first().map(String::as_str).unwrap_or("localhost");
+        let qr_url = format!("http://{primary_host}:{port}/");
+        let qr = crate::clipboard::qr_rgba(&qr_url, 200).and_then(|(w, h, rgba)| {
+            let bmp = cpui::Bitmap::from_rgba(w, h, rgba.clone())?;
+            Some((bmp, w, h, rgba))
+        });
+        let h = 340.0 + (ips.len() as f32 * 34.0).min(170.0);
+        self.ball_tool_view = Some(BallToolView::HttpServer {
+            port,
+            root: info.display_root(),
+            ips,
+            qr,
+        });
+        self.show_ball_tool_window(app, 330.0, h, true);
+    }
+
+    fn ball_tool_window_ui(&mut self, ui: &mut Ui<'_>) {
+        if !self.ball_tool_open {
+            return;
+        }
+        // 仅下拉动作菜单在失焦时自动隐藏；HTTP 详情与结果窗口保持打开直到手动关闭或停止
+        let auto_hide_on_blur = matches!(self.ball_tool_view, Some(BallToolView::Menu { .. }));
+        if ui.window_focused() {
+            self.ball_tool_was_focused = true;
+        } else if auto_hide_on_blur
+            && (self.ball_tool_was_focused
+                || self.ball_tool_opened_at.elapsed() > Duration::from_millis(300))
+        {
+            ui.hide_window();
+            self.ball_tool_open = false;
+            return;
+        }
+        if ui.shortcut_pressed(Shortcut::new(Key::Escape)) {
+            ui.hide_window();
+            self.ball_tool_open = false;
+            return;
+        }
+
+        if let Some((_, at)) = &self.ball_tool_notice {
+            if at.elapsed() > Duration::from_secs(3) {
+                self.ball_tool_notice = None;
+            }
+        }
+
+        let dark = self.is_dark();
+        let bg = if dark { Color::hex(0x1e222a) } else { Color::hex(0xffffff) };
+        let card_bg = if dark { Color::hex(0x252a34) } else { Color::hex(0xf8fafc) };
+        let border = if dark { Color::hex(0x333945) } else { Color::hex(0xe2e8f0) };
+        let hover_bg = if dark { Color::hex(0x2a2f3a) } else { Color::hex(0xf1f5f9) };
+        let accent = if dark { Color::hex(0x60a5fa) } else { Color::hex(0x2563eb) };
+        let danger = Color::hex(0xef4444);
+
+        enum Action {
+            Close,
+            RunHashes(PathBuf),
+            RunLockers(PathBuf),
+            RunPorts(PathBuf),
+            #[cfg(all(windows, feature = "plugin-shot"))]
+            RunQrDecode(PathBuf),
+            StartHttp(PathBuf),
+            StopHttp(u16),
+            KillPid(u32, PathBuf),
+            Notice(String),
+        }
+
+        let mut action: Option<Action> = None;
+        let mut next_hover: Option<usize> = None;
+        let cur_hover = self.ball_tool_hover;
+        let cur_notice = self.ball_tool_notice.as_ref().map(|(m, _)| m.clone());
+        let Some(view) = self.ball_tool_view.as_ref() else {
+            ui.hide_window();
+            self.ball_tool_open = false;
+            return;
+        };
+
+        ui.container(
+            cpui::Style::column()
+                .w_fill()
+                .h_fill()
+                .bg(bg)
+                .border(1.0, border)
+                .p(8)
+                .gap(6),
+        )
+        .children(|ui| {
+            match view {
+                BallToolView::Menu { paths } => {
+                    let first = paths.first().map(String::as_str).unwrap_or("");
+                    let first_path = PathBuf::from(first);
+                    let display_name = first_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| first.to_string());
+                    let header = if paths.len() > 1 {
+                        format!("已拖入 {} 项 · {}", paths.len(), display_name)
+                    } else {
+                        display_name
+                    };
+                    ui.row().w_fill().items_center().px(4).children(|ui| {
+                        ui.text(&header).text_size(12.0).muted().line_clamp(1).w_fill();
+                        if ui.button("").icon(IconName::Close).icon_only().small()
+                            .tooltip("关闭 (Esc)").clicked()
+                        {
+                            action = Some(Action::Close);
+                        }
+                    });
+                    ui.container(cpui::Style::row().w_fill().h(1.0).bg(border));
+
+                    let is_single = paths.len() == 1;
+                    let is_file = is_single && first_path.is_file();
+                    let is_exe = is_file && crate::ball_tools::is_exe_path(&first_path);
+                    #[cfg(all(windows, feature = "plugin-shot"))]
+                    let is_img = is_file && crate::ball_tools::is_image_path(&first_path);
+                    #[cfg(not(all(windows, feature = "plugin-shot")))]
+                    let is_img = false;
+
+                    let mut idx = 0usize;
+                    let mut menu_row = |ui: &mut Ui<'_>, ico: IconName, label: &str| -> bool {
+                        let id = idx;
+                        idx += 1;
+                        let hovered = cur_hover == Some(id);
+                        let (_, resp) = ui.container(
+                            cpui::Style::row()
+                                .w_fill()
+                                .px(6)
+                                .py(6)
+                                .gap(7)
+                                .items_center()
+                                .rounded(4)
+                                .when(hovered, |s| s.bg(hover_bg)),
+                        )
+                        .children_with_response(|ui| {
+                            ui.icon(ico).size(14).text_color(accent);
+                            ui.text(label).text_size(12.5);
+                        });
+                        if resp.hovered() {
+                            next_hover = Some(id);
+                        }
+                        resp.clicked()
+                    };
+
+                    if is_single && menu_row(ui, IconName::Info, "查询占用进程") {
+                        action = Some(Action::RunLockers(first_path.clone()));
+                    }
+                    if is_exe && menu_row(ui, IconName::Terminal, "查询程序端口") {
+                        action = Some(Action::RunPorts(first_path.clone()));
+                    }
+                    if is_file && menu_row(ui, IconName::FileCode, "计算 MD5 / SHA-256") {
+                        action = Some(Action::RunHashes(first_path.clone()));
+                    }
+                    #[cfg(all(windows, feature = "plugin-shot"))]
+                    if is_img && menu_row(ui, IconName::Camera, "识别二维码内容") {
+                        action = Some(Action::RunQrDecode(first_path.clone()));
+                    }
+                    let _ = is_img;
+                    if menu_row(ui, IconName::ExternalLink, "开启 HTTP 静态服务") {
+                        action = Some(Action::StartHttp(first_path.clone()));
+                    }
+                }
+                BallToolView::Hashes { name, md5, sha256 } => {
+                    ui.row().w_fill().items_center().children(|ui| {
+                        ui.text(format!("哈希校验 · {name}")).text_size(12.5).line_clamp(1).w_fill();
+                        if ui.button("").icon(IconName::Close).icon_only().small().clicked() {
+                            action = Some(Action::Close);
+                        }
+                    });
+                    for (label, state) in [("MD5", md5), ("SHA-256", sha256)] {
+                        ui.container(
+                            cpui::Style::column().w_fill().bg(card_bg).border(1.0, border).rounded(5).p(8).gap(4),
+                        )
+                        .children(|ui| {
+                            ui.row().w_fill().items_center().children(|ui| {
+                                ui.text(label).text_size(11.5).muted();
+                                ui.spacer();
+                                if let Some(Ok(val)) = state {
+                                    if ui.button("复制").small().clicked() {
+                                        #[cfg(windows)]
+                                        win::set_clipboard_text(val);
+                                        action = Some(Action::Notice(format!("已复制 {label}")));
+                                    }
+                                }
+                            });
+                            match state {
+                                None => { ui.text("计算中...").text_size(12.0).muted(); }
+                                Some(Ok(val)) => {
+                                    let wrap_w = (ui.window_size().0 - 38.0).max(160.0);
+                                    let display = crate::clipboard::wrap_for_width(val, wrap_w, 12.0);
+                                    ui.text(&display).text_size(12.0).w_fill();
+                                }
+                                Some(Err(e)) => { ui.text(e).text_size(11.5).text_color(danger); }
+                            }
+                        });
+                    }
+                }
+                BallToolView::Lockers { name, path, result } => {
+                    ui.row().w_fill().items_center().gap(4).children(|ui| {
+                        ui.text(format!("占用进程 · {name}")).text_size(12.5).line_clamp(1).w_fill();
+                        if ui.button("").icon(IconName::Refresh).icon_only().small()
+                            .tooltip("重新查询").clicked()
+                        {
+                            action = Some(Action::RunLockers(path.clone()));
+                        }
+                        if ui.button("").icon(IconName::Close).icon_only().small().clicked() {
+                            action = Some(Action::Close);
+                        }
+                    });
+                    ui.scroll().fill().gap(4.0).children(|ui| match result {
+                        Ok(list) if list.is_empty() => {
+                            ui.text("当前未检测到占用该文件/目录的进程").text_size(12.0).muted();
+                        }
+                        Ok(list) => {
+                            for item in list {
+                                ui.container(
+                                    cpui::Style::column().w_fill().bg(card_bg).border(1.0, border).rounded(4).px(8).py(6).gap(3),
+                                )
+                                .children(|ui| {
+                                    ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                        ui.text(&item.name).text_size(12.5).line_clamp(1).w_fill();
+                                        ui.text(format!("PID {}", item.pid)).text_size(11.0).muted();
+                                        if let Some(exe) = &item.exe_path {
+                                            if ui.button("").icon(IconName::FolderOpen).icon_only().small()
+                                                .tooltip("打开所在位置").clicked()
+                                            {
+                                                #[cfg(windows)]
+                                                win::open_location(exe);
+                                            }
+                                        }
+                                        if ui.button("结束").small().danger().clicked() {
+                                            action = Some(Action::KillPid(item.pid, path.clone()));
+                                        }
+                                    });
+                                    if let Some(exe) = &item.exe_path {
+                                        let dir = std::path::Path::new(exe)
+                                            .parent()
+                                            .map(|p| p.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| exe.clone());
+                                        ui.text(&dir).text_size(11.0).muted().line_clamp(1);
+                                    }
+                                });
+                            }
+                        }
+                        Err(e) => { ui.text(e).text_size(12.0).text_color(danger); }
+                    });
+                }
+                BallToolView::Ports { name, path, result } => {
+                    ui.row().w_fill().items_center().gap(4).children(|ui| {
+                        ui.text(format!("程序端口 · {name}")).text_size(12.5).line_clamp(1).w_fill();
+                        if ui.button("").icon(IconName::Refresh).icon_only().small()
+                            .tooltip("重新查询").clicked()
+                        {
+                            action = Some(Action::RunPorts(path.clone()));
+                        }
+                        if ui.button("").icon(IconName::Close).icon_only().small().clicked() {
+                            action = Some(Action::Close);
+                        }
+                    });
+                    ui.scroll().fill().gap(3.0).children(|ui| match result {
+                        Ok(list) if list.is_empty() => {
+                            ui.text("未检测到该程序正在运行或占用端口").text_size(12.0).muted();
+                        }
+                        Ok(list) => {
+                            for item in list {
+                                let line = format!("{}  {}  [{}]  PID {}", item.proto, item.local, item.state, item.pid);
+                                ui.container(
+                                    cpui::Style::row().w_fill().bg(card_bg).border(1.0, border).rounded(4).px(8).py(5).items_center().gap(6),
+                                )
+                                .children(|ui| {
+                                    ui.text(&line).text_size(12.0).w_fill();
+                                    if ui.button("").icon(IconName::Copy).icon_only().small()
+                                        .tooltip("复制").clicked()
+                                    {
+                                        #[cfg(windows)]
+                                        win::set_clipboard_text(&item.local);
+                                        action = Some(Action::Notice(format!("已复制 {}", item.local)));
+                                    }
+                                });
+                            }
+                        }
+                        Err(e) => { ui.text(e).text_size(12.0).text_color(danger); }
+                    });
+                }
+                #[cfg(all(windows, feature = "plugin-shot"))]
+                BallToolView::QrDecode { name, result } => {
+                    ui.row().w_fill().items_center().children(|ui| {
+                        ui.text(format!("二维码识别 · {name}")).text_size(12.5).line_clamp(1).w_fill();
+                        if ui.button("").icon(IconName::Close).icon_only().small().clicked() {
+                            action = Some(Action::Close);
+                        }
+                    });
+                    ui.scroll().fill().gap(4.0).children(|ui| match result {
+                        Ok(list) if list.is_empty() => {
+                            ui.text("未在图片中识别到二维码").text_size(12.0).muted();
+                        }
+                        Ok(list) => {
+                            for text in list {
+                                ui.container(
+                                    cpui::Style::column().w_fill().bg(card_bg).border(1.0, border).rounded(4).p(8).gap(4),
+                                )
+                                .children(|ui| {
+                                    let wrap_w = (ui.window_size().0 - 48.0).max(160.0);
+                                    let display = crate::clipboard::wrap_for_width(text, wrap_w, 12.0);
+                                    ui.text(&display).text_size(12.0).w_fill();
+                                    ui.row().w_fill().justify_end().gap(6).children(|ui| {
+                                        let trimmed = text.trim();
+                                        let lower = trimmed.to_ascii_lowercase();
+                                        if lower.starts_with("http://") || lower.starts_with("https://") {
+                                            if ui.button("打开").small().clicked() {
+                                                win::shell_open(trimmed);
+                                            }
+                                        }
+                                        if ui.button("复制").small().primary().clicked() {
+                                            win::set_clipboard_text(text);
+                                            action = Some(Action::Notice("已复制二维码内容".to_string()));
+                                        }
+                                    });
+                                });
+                            }
+                        }
+                        Err(e) => { ui.text(e).text_size(12.0).text_color(danger); }
+                    });
+                }
+                BallToolView::HttpServer { port, root, ips, qr } => {
+                    ui.row().w_fill().items_center().children(|ui| {
+                        ui.text(format!("HTTP 静态服务 · 端口 {port}")).text_size(12.5).w_fill();
+                        if ui.button("").icon(IconName::Close).icon_only().small().clicked() {
+                            action = Some(Action::Close);
+                        }
+                    });
+                    ui.row().w_fill().items_center().gap(4).children(|ui| {
+                        ui.text(root).text_size(11.0).muted().line_clamp(1).w_fill();
+                        if ui.button("").icon(IconName::FolderOpen).icon_only().small()
+                            .tooltip("在资源管理器中打开目录").clicked()
+                        {
+                            #[cfg(windows)]
+                            win::shell_open(root);
+                        }
+                    });
+                    if let Some((bmp, w, h, rgba)) = qr {
+                        let show_sz = (*w).min(190) as f32;
+                        ui.row().w_fill().justify_center().py(2).children(|ui| {
+                            ui.image(bmp).w(show_sz).h(show_sz);
+                        });
+                        ui.row().w_fill().justify_center().children(|ui| {
+                            if ui.button("复制二维码").small().clicked() {
+                                #[cfg(windows)]
+                                let ok = win::set_clipboard_rgba(*w, *h, rgba);
+                                #[cfg(not(windows))]
+                                let ok = false;
+                                action = Some(Action::Notice(if ok {
+                                    "已复制二维码到剪贴板".to_string()
+                                } else {
+                                    "复制失败".to_string()
+                                }));
+                            }
+                        });
+                    }
+                    ui.scroll().fill().gap(3.0).children(|ui| {
+                        for ip in ips {
+                            let url = format!("http://{ip}:{port}/");
+                            ui.container(
+                                cpui::Style::row().w_fill().bg(card_bg).border(1.0, border).rounded(4).px(6).py(4).items_center().gap(4),
+                            )
+                            .children(|ui| {
+                                ui.text(&url).text_size(12.0).w_fill().line_clamp(1);
+                                if ui.button("").icon(IconName::Copy).icon_only().small()
+                                    .tooltip("复制链接").clicked()
+                                {
+                                    #[cfg(windows)]
+                                    win::set_clipboard_text(&url);
+                                    action = Some(Action::Notice(format!("已复制 {url}")));
+                                }
+                                if ui.button("").icon(IconName::ExternalLink).icon_only().small()
+                                    .tooltip("在浏览器中打开").clicked()
+                                {
+                                    #[cfg(windows)]
+                                    win::shell_open(&url);
+                                }
+                            });
+                        }
+                    });
+                    ui.row().w_fill().children(|ui| {
+                        if ui.button("停止服务").small().danger().w_fill().clicked() {
+                            action = Some(Action::StopHttp(*port));
+                        }
+                    });
+                }
+            }
+
+            if let Some(msg) = &cur_notice {
+                ui.text(msg).text_size(11.0).text_color(accent);
+            }
+        });
+        self.ball_tool_hover = next_hover;
+
+        if let Some(act) = action {
+            match act {
+                Action::Close => {
+                    ui.hide_window();
+                    self.ball_tool_open = false;
+                }
+                Action::Notice(msg) => {
+                    self.ball_tool_notice = Some((msg, Instant::now()));
+                }
+                Action::RunHashes(path) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.ball_hash_rx = Some(rx);
+                    self.ball_tool_view = Some(BallToolView::Hashes { name, md5: None, sha256: None });
+                    let waker = self.waker.clone();
+                    let (x, y, h) = Self::clamp_tool_pos(380.0, 232.0, true);
+                    #[cfg(windows)]
+                    win::show_quick_window(BALL_TOOL_TITLE, x, y, 380.0, h);
+                    std::thread::spawn(move || {
+                        let md5 = crate::ball_tools::md5_file(&path);
+                        #[cfg(windows)]
+                        let sha256 = win::file_sha256(&path);
+                        #[cfg(not(windows))]
+                        let sha256 = Err("不支持的平台".to_string());
+                        let _ = tx.send((md5, sha256));
+                        if let Some(w) = waker {
+                            w.wake();
+                        }
+                    });
+                }
+                Action::RunLockers(path) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let result = crate::ball_tools::file_lockers(&path);
+                    self.ball_tool_view = Some(BallToolView::Lockers { name, path, result });
+                    let (x, y, h) = Self::clamp_tool_pos(400.0, 280.0, true);
+                    #[cfg(windows)]
+                    win::show_quick_window(BALL_TOOL_TITLE, x, y, 400.0, h);
+                }
+                Action::KillPid(pid, path) => {
+                    let ok = crate::ball_tools::kill_pid(pid);
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let result = crate::ball_tools::file_lockers(&path);
+                    self.ball_tool_view = Some(BallToolView::Lockers { name, path, result });
+                    self.ball_tool_notice = Some((
+                        if ok { format!("已结束 PID {pid}") } else { format!("结束 PID {pid} 失败（可能需要管理员权限）") },
+                        Instant::now(),
+                    ));
+                }
+                Action::RunPorts(path) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let result = crate::ball_tools::exe_ports(&path);
+                    self.ball_tool_view = Some(BallToolView::Ports { name, path, result });
+                    let (x, y, h) = Self::clamp_tool_pos(380.0, 260.0, true);
+                    #[cfg(windows)]
+                    win::show_quick_window(BALL_TOOL_TITLE, x, y, 380.0, h);
+                }
+                #[cfg(all(windows, feature = "plugin-shot"))]
+                Action::RunQrDecode(path) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let result = crate::ball_tools::decode_qr_file(&path);
+                    self.ball_tool_view = Some(BallToolView::QrDecode { name, result });
+                    let (x, y, h) = Self::clamp_tool_pos(360.0, 320.0, true);
+                    win::show_quick_window(BALL_TOOL_TITLE, x, y, 360.0, h);
+                }
+                Action::StartHttp(path) => match crate::http_server::start(&path) {
+                    Ok(outcome) => {
+                        let (info, already) = match outcome {
+                            crate::http_server::StartOutcome::Started(i) => (i, false),
+                            crate::http_server::StartOutcome::AlreadyRunning(i) => (i, true),
+                        };
+                        let ips = crate::http_server::detect_all_ips();
+                        let primary_host = ips.first().map(String::as_str).unwrap_or("localhost");
+                        let qr_url = format!("http://{primary_host}:{}/", info.port);
+                        let qr = crate::clipboard::qr_rgba(&qr_url, 200).and_then(|(w, h, rgba)| {
+                            let bmp = cpui::Bitmap::from_rgba(w, h, rgba.clone())?;
+                            Some((bmp, w, h, rgba))
+                        });
+                        let raw_h = 340.0 + (ips.len() as f32 * 34.0).min(170.0) + if already { 20.0 } else { 0.0 };
+                        let (x, y, h) = Self::clamp_tool_pos(330.0, raw_h, true);
+                        self.ball_tool_view = Some(BallToolView::HttpServer {
+                            port: info.port,
+                            root: info.display_root(),
+                            ips,
+                            qr,
+                        });
+                        self.ball_tool_notice = if already {
+                            Some((format!("该目录已在端口 {} 启动", info.port), Instant::now()))
+                        } else {
+                            None
+                        };
+                        #[cfg(windows)]
+                        win::show_quick_window(BALL_TOOL_TITLE, x, y, 330.0, h);
+                    }
+                    Err(e) => {
+                        self.ball_tool_notice = Some((e, Instant::now()));
+                    }
+                },
+                Action::StopHttp(port) => {
+                    crate::http_server::stop(port);
+                    ui.hide_window();
+                    self.ball_tool_open = false;
+                }
             }
         }
     }
@@ -3585,6 +4542,10 @@ impl App for FilesApp {
         }
         if ui.window() == clipboard_window() {
             self.clipboard_window_ui(ui);
+            return;
+        }
+        if ui.window() == ball_tool_window() {
+            self.ball_tool_window_ui(ui);
             return;
         }
         // 位置与尺寸记忆：每帧记，关闭时 persist() 落盘。最小化时尺寸可能为 0，忽略。
@@ -3789,6 +4750,9 @@ impl App for FilesApp {
                         self.settings.ball_pos = Some((x, y));
                         self.persist();
                     }
+                    NativeEvent::BallDrop(paths) => {
+                        self.open_ball_drop_menu(app, paths);
+                    }
                     NativeEvent::Relaunch => {
                         // 恢复到上次显示状态：隐藏则显示，已显示则前移；relaunch=show 时强制显示。
                         if !app.is_window_visible(main_window()) {
@@ -3893,7 +4857,15 @@ impl App for FilesApp {
                                 (p.toggle)();
                             }
                         }
+                        TrayClick::HttpServer(port) => {
+                            self.open_http_server_window(app, port);
+                        }
+                        TrayClick::StopAllHttpServers => {
+                            let n = crate::http_server::stop_all();
+                            self.set_status(format!("已停止 {n} 个 HTTP 服务"));
+                        }
                         TrayClick::Quit => {
+                            crate::http_server::stop_all();
                             for p in self.plugins.drain(..) {
                                 (p.stop)();
                             }
@@ -3913,6 +4885,7 @@ impl App for FilesApp {
 
         if self.pending_quit {
             self.pending_quit = false;
+            crate::http_server::stop_all();
             for p in self.plugins.drain(..) {
                 (p.stop)();
             }
@@ -3929,6 +4902,7 @@ impl App for FilesApp {
         if let Some(staging) = self.pending_apply_update.take() {
             match crate::updater::launch_apply_and_restart(&staging) {
                 Ok(()) => {
+                    crate::http_server::stop_all();
                     for p in self.plugins.drain(..) {
                         (p.stop)();
                     }
@@ -4020,6 +4994,34 @@ impl App for FilesApp {
                 }
             }
         }
+        if let Some(port) = self.pending_open_http.take() {
+            self.open_http_server_window(app, port);
+        }
+        if let Some(rx) = &self.ball_hash_rx {
+            if let Ok((md5, sha256)) = rx.try_recv() {
+                if let Some(BallToolView::Hashes { md5: m, sha256: s, .. }) = self.ball_tool_view.as_mut() {
+                    *m = Some(md5);
+                    *s = Some(sha256);
+                }
+                self.ball_hash_rx = None;
+            }
+        }
+        #[cfg(windows)]
+        if self.ball_tool_open {
+            if !app.windows().contains(&ball_tool_window()) {
+                if self.ball_tool_styled {
+                    self.ball_tool_open = false;
+                } else {
+                    app.waker().wake();
+                }
+            } else if !self.ball_tool_styled {
+                if win::apply_quick_window_style(BALL_TOOL_TITLE) {
+                    self.ball_tool_styled = true;
+                } else {
+                    app.waker().wake();
+                }
+            }
+        }
 
         // 窗口打开后应用层级/透明度/边缘缩放 + 文件拖出子类。CPUI 的窗口句柄要等
         // 第一帧之后才拿得到，且首次常常拿不到，所以要重试直到成功，不能只试一次。
@@ -4072,6 +5074,10 @@ impl App for FilesApp {
         }
         if window == clipboard_window() {
             self.clip_win_open = false;
+            return true;
+        }
+        if window == ball_tool_window() {
+            self.ball_tool_open = false;
             return true;
         }
         self.settings.window_visible = false;

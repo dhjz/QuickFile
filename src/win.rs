@@ -78,7 +78,7 @@ const FILE_NOTIFY_CHANGE_ALL: FILE_NOTIFY_CHANGE = FILE_NOTIFY_CHANGE_FILE_NAME
 /// 托盘菜单动作。定义在 app 层（这里直接引用 app 的枚举，避免重复）。
 use crate::app::TrayClick;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeEvent {
     Toggle,            // 全局热键
     ToggleQuickWindow, // 快捷窗口全局热键
@@ -89,6 +89,7 @@ pub enum NativeEvent {
     BallLeftClick,
     BallRightClick(i32, i32),
     BallMoved(i32, i32),
+    BallDrop(Vec<String>),
 }
 
 pub struct Native {
@@ -291,6 +292,18 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             }
         }
     }
+    let http_servers = crate::http_server::list();
+    if !http_servers.is_empty() {
+        unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()); }
+        for (idx, srv) in http_servers.iter().take(49).enumerate() {
+            let mut text: Vec<u16> = format!("HTTP 服务: {}", srv.port).encode_utf16().collect();
+            text.push(0);
+            unsafe { AppendMenuW(menu, MF_STRING, 200 + idx, text.as_ptr()); }
+        }
+        let mut stop_all_text: Vec<u16> = "停止所有 HTTP 服务".encode_utf16().collect();
+        stop_all_text.push(0);
+        unsafe { AppendMenuW(menu, MF_STRING, 250, stop_all_text.as_ptr()); }
+    }
     unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()); }
     let mut ver_text: Vec<u16> = format!("版本号: {}", env!("CARGO_PKG_VERSION")).encode_utf16().collect();
     ver_text.push(0);
@@ -320,7 +333,9 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         7 => Some(TrayClick::ToggleAutoStart),
         8 => Some(TrayClick::ToggleBallPinned),
         9 => Some(TrayClick::OpenProgramDir),
-        n if n >= 100 => Some(TrayClick::Plugin((n - 100) as usize)),
+        n if (100..200).contains(&n) => Some(TrayClick::Plugin((n - 100) as usize)),
+        250 => Some(TrayClick::StopAllHttpServers),
+        n if (200..250).contains(&n) => http_servers.get((n - 200) as usize).map(|s| TrayClick::HttpServer(s.port)),
         _ => None,
     };
     if let (Some(a), Some(tx)) = (action, TRAY_TX.get()) {
@@ -507,6 +522,119 @@ pub fn set_clipboard_text(text: &str) -> bool {
         }
         CloseClipboard();
         ok
+    }
+}
+
+/// 将 RGBA 像素写入系统剪贴板（top-down 32 位 BGRA `CF_DIB`）。
+pub fn set_clipboard_rgba(w: u32, h: u32, rgba: &[u8]) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
+    const CF_DIB: u32 = 8;
+    let pixel_bytes = (w as usize) * (h as usize) * 4;
+    if rgba.len() < pixel_bytes || w == 0 || h == 0 {
+        return false;
+    }
+    let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
+    let total_bytes = header_size + pixel_bytes;
+    let mut bih: BITMAPINFOHEADER = unsafe { std::mem::zeroed() };
+    bih.biSize = header_size as u32;
+    bih.biWidth = w as i32;
+    bih.biHeight = -(h as i32); // top-down
+    bih.biPlanes = 1;
+    bih.biBitCount = 32;
+    bih.biCompression = BI_RGB;
+
+    unsafe {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !opened {
+            return false;
+        }
+        EmptyClipboard();
+        let handle = GlobalAlloc(GMEM_MOVEABLE, total_bytes);
+        if handle.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let dst = GlobalLock(handle) as *mut u8;
+        if dst.is_null() {
+            GlobalFree(handle);
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(&bih as *const _ as *const u8, dst, header_size);
+        let px_dst = dst.add(header_size);
+        for i in 0..(w as usize * h as usize) {
+            let s = i * 4;
+            *px_dst.add(s) = rgba[s + 2];     // B
+            *px_dst.add(s + 1) = rgba[s + 1]; // G
+            *px_dst.add(s + 2) = rgba[s];     // R
+            *px_dst.add(s + 3) = rgba[s + 3]; // A
+        }
+        GlobalUnlock(handle);
+        let ok = !SetClipboardData(CF_DIB, handle).is_null();
+        if !ok {
+            GlobalFree(handle);
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
+/// 将 Unix 秒时间戳转为 Windows 本地时区 `yyyy-MM-dd HH:mm:ss`。
+pub fn unix_secs_to_local_datetime(secs: u64) -> Option<String> {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let ticks = secs.checked_add(11_644_473_600)?.checked_mul(10_000_000)?;
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    unsafe {
+        let mut utc: SYSTEMTIME = std::mem::zeroed();
+        let mut local: SYSTEMTIME = std::mem::zeroed();
+        if FileTimeToSystemTime(&ft, &mut utc) == 0 {
+            return None;
+        }
+        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0 {
+            return None;
+        }
+        Some(format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond
+        ))
+    }
+}
+
+/// 发送系统媒体键（如 `VK_VOLUME_UP` / `VK_VOLUME_DOWN` / `VK_VOLUME_MUTE`）。
+pub fn send_media_key(vk: u16) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    };
+    let make = |flags: u32| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [make(0), make(KEYEVENTF_KEYUP)];
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
     }
 }
 
@@ -2345,7 +2473,8 @@ unsafe fn is_foreground_fullscreen(ball_hwnd: HWND) -> bool {
 unsafe extern "system" fn ball_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, SetCapture};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        HTCLIENT, HWND_TOPMOST, KillTimer, MA_NOACTIVATE, SetTimer, WM_MOUSEACTIVATE, WM_TIMER,
+        HTCLIENT, HWND_TOPMOST, KillTimer, MA_NOACTIVATE, SetTimer, WM_DROPFILES, WM_MBUTTONUP,
+        WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_TIMER,
     };
     const WM_CAPTURECHANGED: u32 = 0x0215;
 
@@ -2473,6 +2602,54 @@ unsafe extern "system" fn ball_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
             return 0;
         },
+        WM_MBUTTONUP => {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_VOLUME_MUTE;
+            send_media_key(VK_VOLUME_MUTE);
+            return 0;
+        }
+        WM_MOUSEWHEEL => {
+            use std::sync::atomic::AtomicI32;
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_VOLUME_DOWN, VK_VOLUME_UP};
+            static BALL_WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
+            let delta = ((wparam >> 16) as u16) as i16 as i32;
+            let total = BALL_WHEEL_ACCUM.fetch_add(delta, Ordering::Relaxed) + delta;
+            let steps = total / 120;
+            if steps != 0 {
+                BALL_WHEEL_ACCUM.fetch_sub(steps * 120, Ordering::Relaxed);
+                let vk = if steps > 0 { VK_VOLUME_UP } else { VK_VOLUME_DOWN };
+                for _ in 0..steps.abs().min(5) {
+                    send_media_key(vk);
+                }
+            }
+            return 0;
+        }
+        WM_DROPFILES => {
+            use windows_sys::Win32::UI::Shell::{DragFinish, HDROP};
+            let hdrop = wparam as HDROP;
+            let mut paths = Vec::new();
+            unsafe {
+                let count = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0);
+                for idx in 0..count {
+                    let len = DragQueryFileW(hdrop, idx, std::ptr::null_mut(), 0);
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let got = DragQueryFileW(hdrop, idx, buf.as_mut_ptr(), buf.len() as u32);
+                    if got > 0 {
+                        paths.push(String::from_utf16_lossy(&buf[..got as usize]));
+                    }
+                }
+                DragFinish(hdrop);
+            }
+            if !paths.is_empty() {
+                if let Some(tx) = EVENT_TX.get() {
+                    let _ = tx.send(NativeEvent::BallDrop(paths));
+                }
+                wake_app();
+            }
+            return 0;
+        }
         _ => {}
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -2519,6 +2696,8 @@ fn ensure_ball_window() -> HWND {
             std::ptr::null(),
         );
         if !hwnd.is_null() {
+            use windows_sys::Win32::UI::Shell::DragAcceptFiles;
+            DragAcceptFiles(hwnd, 1);
             BALL_HWND.store(hwnd as usize, Ordering::Relaxed);
             install_ball_win_event_hooks();
             SetTimer(hwnd, BALL_TIMER_ID, BALL_TIMER_FALLBACK_MS, None);
