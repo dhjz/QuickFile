@@ -120,8 +120,9 @@ impl Stitcher {
         }
     }
 
-    pub fn canvas(&self) -> (&[u8], u32, u32) {
-        (&self.canvas, self.width, self.height)
+    /// 移交内部画布所有权，避免进入预览时 `to_vec()` 造成双倍峰值内存。
+    pub fn into_canvas(self) -> (Vec<u8>, u32, u32) {
+        (self.canvas, self.width, self.height)
     }
 
     pub fn height(&self) -> u32 {
@@ -624,5 +625,16 @@ mod tests {
         let s_diff = frame_diff_stats(&a, &c_scrolled, w, h);
         assert!(s_same.changed_ratio < 0.01);
         assert!(s_diff.changed_ratio > 0.5);
+    }
+
+    #[test]
+    fn into_canvas_transfers_dimensions_and_data() {
+        let (w, h) = (64, 48);
+        let mut s = Stitcher::new(10000);
+        let frame = synth(w, h, 0, 0, 0, 0);
+        assert_eq!(s.push(&frame, w, h), StitchResult::Initial);
+        let (px, cw, ch) = s.into_canvas();
+        assert_eq!((cw, ch), (w, h));
+        assert_eq!(px.len(), (w * h * 4) as usize);
     }
 }

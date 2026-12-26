@@ -1,6 +1,7 @@
 //! 截图插件独立线程与自适应滚动状态机（支持自动/手动双模式与 CPUI Offscreen 面板）。
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::sync::mpsc::channel;
 use std::thread::JoinHandle;
 
@@ -10,24 +11,28 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture,
-    UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_RETURN,
+    UnregisterHotKey, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetCursorPos, GetMessageW, HHOOK, KillTimer, LLMHF_INJECTED, MSLLHOOKSTRUCT, PostMessageW,
-    RegisterClassW, SetForegroundWindow, SetTimer, SetWindowsHookExW, ShowWindow, SW_HIDE,
-    SW_SHOW, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_POPUP,
+    GetCursorPos, GetMessageW, HHOOK, IDC_ARROW, IDC_CROSS, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LLMHF_INJECTED, LoadCursorW, MSLLHOOKSTRUCT, PostMessageW,
+    RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowsHookExW, ShowWindow,
+    SW_HIDE, SW_SHOW, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SIZE,
+    WM_TIMER, WNDCLASSW, WS_POPUP,
 };
 
 use super::capture;
 use super::config::{self, SaveFormat, ShotConfig};
 use super::stitch::{self, StitchResult, Stitcher};
 use super::ui::{
-    self, CpuiPanel, Handle, PREVIEW_BAR_LOG_H, PreviewBarAction, PreviewBarApp, PreviewCache,
-    Rect, SCROLL_BAR_LOG_H, SCROLL_BAR_LOG_W, ScrollBarAction, ScrollBarApp, TOAST_LOG_H,
-    TOAST_LOG_W, ToastApp, ToolbarAction, ToolbarApp, UiWindows, now_ms, pcwstr, wide,
+    self, AnnotKind, AnnotTool, Annotation, CpuiPanel, Handle, PREVIEW_BAR_LOG_H, PreviewBarAction,
+    PreviewBarApp, PreviewCache, Rect, SCROLL_BAR_LOG_H, SCROLL_BAR_LOG_W, ScrollBarAction,
+    ScrollBarApp, TOAST_LOG_H, TOAST_LOG_W, ToastApp, ToolbarAction, ToolbarApp, UiWindows, now_ms,
+    pcwstr, wide,
 };
 use crate::hotkey::parse_hotkey;
 use crate::log;
@@ -43,6 +48,7 @@ const HOTKEY_SCROLL_CANCEL: i32 = 204;
 const TIMER_SCROLL: usize = 1;
 const TIMER_TOAST: usize = 2;
 const TIMER_FOLLOW_MONITOR: usize = 3;
+const TIMER_DELAY: usize = 4;
 
 const SCROLL_TICK_MS: u32 = 40;
 const FOLLOW_MONITOR_MS: u32 = 60;
@@ -179,6 +185,10 @@ fn run_thread(cfg: ShotConfig, tx: std::sync::mpsc::Sender<Result<usize, String>
             preview_cache: None,
             mouse_hook: None,
             hotkey_registered: hotkey_ok,
+            last_selection: None,
+            toast_path: None,
+            delay_left: 0,
+            cursor_handle: None,
         };
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         HOOK_HOST.with(|c| *c.borrow_mut() = host.0 as usize);
@@ -270,6 +280,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 enum DragKind {
     Create { ax: i32, ay: i32 },
     Adjust { handle: Handle, orig: Rect, ax: i32, ay: i32 },
+    Draw { kind: AnnotKind, ax: i32, ay: i32 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -308,13 +319,20 @@ enum Mode {
         snap_rect: Option<Rect>,
         selection: Option<Rect>,
         drag: Option<DragKind>,
+        hover_pt: Option<(i32, i32)>,
+        tool: AnnotTool,
+        annotations: Vec<Annotation>,
+        active_annot: Option<Annotation>,
     },
     Scroll(ScrollState),
     Preview {
         pixels: Vec<u8>,
         w: u32,
         h: u32,
+        scroll_x: i32,
         scroll_y: i32,
+        zoom: Option<f32>,
+        dragging_sb: bool,
     },
 }
 
@@ -332,28 +350,22 @@ struct ShotApp {
     preview_cache: Option<PreviewCache>,
     mouse_hook: Option<HHOOK>,
     hotkey_registered: bool,
+    last_selection: Option<Rect>,
+    toast_path: Option<PathBuf>,
+    delay_left: u32,
+    cursor_handle: Option<Handle>,
 }
 
 impl ShotApp {
     fn handle(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         match msg {
             WM_APP_TOGGLE => {
-                if matches!(self.mode, Mode::Select { .. }) {
-                    self.cancel_all();
-                } else {
-                    self.start_select();
-                }
+                self.on_toggle_hotkey();
                 true
             }
             WM_HOTKEY => {
                 match wp.0 as i32 {
-                    HOTKEY_ID => {
-                        if matches!(self.mode, Mode::Select { .. }) {
-                            self.cancel_all();
-                        } else {
-                            self.start_select();
-                        }
-                    }
+                    HOTKEY_ID => self.on_toggle_hotkey(),
                     HOTKEY_SCROLL_PAUSE if matches!(self.mode, Mode::Scroll(_)) => {
                         self.toggle_scroll_pause();
                     }
@@ -378,12 +390,16 @@ impl ShotApp {
                 } else if wp.0 == TIMER_FOLLOW_MONITOR {
                     self.poll_follow_monitor();
                     true
+                } else if wp.0 == TIMER_DELAY {
+                    self.tick_delay();
+                    true
                 } else if wp.0 == TIMER_TOAST {
                     unsafe {
                         let _ = KillTimer(Some(self.host), TIMER_TOAST);
                     }
                     UiWindows::hide(self.ui.toast);
                     self.toast_panel = None;
+                    self.toast_path = None;
                     trim_working_set();
                     true
                 } else {
@@ -392,6 +408,21 @@ impl ShotApp {
             }
             WM_KEYDOWN => {
                 self.on_key(hwnd, wp.0 as u32);
+                true
+            }
+            WM_SETCURSOR if hwnd == self.ui.overlay => {
+                self.apply_overlay_cursor();
+                true
+            }
+            WM_LBUTTONDOWN if hwnd == self.ui.toast => {
+                if let Some(p) = self.toast_path.take() {
+                    unsafe {
+                        let _ = KillTimer(Some(self.host), TIMER_TOAST);
+                    }
+                    UiWindows::hide(self.ui.toast);
+                    self.toast_panel = None;
+                    crate::win::open_location(&p.to_string_lossy());
+                }
                 true
             }
             // ---- Overlay ----
@@ -404,7 +435,7 @@ impl ShotApp {
                 let (lx, ly) = unpack_lp(lp);
                 let sx = self.full.x + lx;
                 let sy = self.full.y + ly;
-                if let Mode::Select { selection: Some(sel), .. } = &self.mode {
+                if let Mode::Select { selection: Some(sel), tool: AnnotTool::None, .. } = &self.mode {
                     if sel.contains(sx, sy) {
                         self.copy_selection_and_close(*sel);
                     }
@@ -439,6 +470,10 @@ impl ShotApp {
             }
             // ---- Preview Window + CPUI Bottom Bar ----
             WM_ERASEBKGND if hwnd == self.ui.preview || hwnd == self.ui.preview_bar => true,
+            WM_SIZE if hwnd == self.ui.preview => {
+                self.layout_preview();
+                true
+            }
             WM_PAINT if hwnd == self.ui.preview => {
                 self.paint_preview();
                 true
@@ -456,7 +491,67 @@ impl ShotApp {
             }
             WM_MOUSEWHEEL if hwnd == self.ui.preview => {
                 let delta = ((wp.0 >> 16) as u16 as i16) as i32;
-                self.scroll_preview(-delta / 2);
+                let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+                let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+                if ctrl {
+                    self.step_preview_zoom(if delta > 0 { 1.2 } else { 1.0 / 1.2 });
+                } else if shift {
+                    self.scroll_preview_xy(-delta / 2, 0);
+                } else {
+                    self.scroll_preview_xy(0, -delta / 2);
+                }
+                true
+            }
+            WM_LBUTTONDOWN if hwnd == self.ui.preview => {
+                let (x, y) = unpack_lp(lp);
+                let (_cw, ch) = client_size(self.ui.preview);
+                let bar_h = (PREVIEW_BAR_LOG_H * self.scale) as i32;
+                let view_h = (ch - bar_h).max(1);
+                if let Some(cache) = self.preview_cache.as_ref() {
+                    if cache.hit_scrollbar(x, y, view_h) {
+                        let next_y = cache.scroll_from_y(y, view_h);
+                        if let Mode::Preview { scroll_y, dragging_sb, .. } = &mut self.mode {
+                            *dragging_sb = true;
+                            *scroll_y = next_y;
+                        }
+                        unsafe {
+                            SetCapture(self.ui.preview);
+                            let _ = InvalidateRect(Some(self.ui.preview), None, false);
+                        }
+                    }
+                }
+                true
+            }
+            WM_MOUSEMOVE if hwnd == self.ui.preview => {
+                let (_x, y) = unpack_lp(lp);
+                let is_drag = matches!(&self.mode, Mode::Preview { dragging_sb: true, .. });
+                if is_drag {
+                    let (_cw, ch) = client_size(self.ui.preview);
+                    let bar_h = (PREVIEW_BAR_LOG_H * self.scale) as i32;
+                    let view_h = (ch - bar_h).max(1);
+                    if let Some(cache) = self.preview_cache.as_ref() {
+                        let next_y = cache.scroll_from_y(y, view_h);
+                        if let Mode::Preview { scroll_y, .. } = &mut self.mode {
+                            if *scroll_y != next_y {
+                                *scroll_y = next_y;
+                                unsafe {
+                                    let _ = InvalidateRect(Some(self.ui.preview), None, false);
+                                }
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            WM_LBUTTONUP if hwnd == self.ui.preview => {
+                if let Mode::Preview { dragging_sb, .. } = &mut self.mode {
+                    if *dragging_sb {
+                        *dragging_sb = false;
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                    }
+                }
                 true
             }
             WM_LBUTTONDBLCLK if hwnd == self.ui.preview => {
@@ -512,12 +607,84 @@ impl ShotApp {
         slot.as_mut()
     }
 
+    fn on_toggle_hotkey(&mut self) {
+        if self.delay_left > 0 {
+            unsafe {
+                let _ = KillTimer(Some(self.host), TIMER_DELAY);
+            }
+            self.delay_left = 0;
+            self.show_toast("已取消延时截图", "", false);
+            return;
+        }
+        match &self.mode {
+            Mode::Select { .. } => self.cancel_all(),
+            Mode::Scroll(_) => {
+                self.show_toast("正在滚动长截图", "请先完成或取消当前截图", false);
+            }
+            Mode::Preview { .. } => {
+                unsafe {
+                    let _ = SetForegroundWindow(self.ui.preview);
+                }
+                self.show_toast("预览窗口已打开", "请先保存或关闭当前长截图", false);
+            }
+            Mode::Idle => self.start_select(),
+        }
+    }
+
+    fn start_delay_shot(&mut self, secs: u32) {
+        self.cancel_all();
+        self.delay_left = secs.max(1);
+        self.show_toast_raw("延时截图中", &format!("{} 秒后进入框选（再按热键取消）", self.delay_left), true, false, 1500);
+        unsafe {
+            SetTimer(Some(self.host), TIMER_DELAY, 1000, None);
+        }
+    }
+
+    fn tick_delay(&mut self) {
+        if self.delay_left <= 1 {
+            self.delay_left = 0;
+            unsafe {
+                let _ = KillTimer(Some(self.host), TIMER_DELAY);
+                let _ = KillTimer(Some(self.host), TIMER_TOAST);
+            }
+            UiWindows::hide(self.ui.toast);
+            self.toast_panel = None;
+            self.start_select();
+        } else {
+            self.delay_left -= 1;
+            self.show_toast_raw("延时截图中", &format!("{} 秒后进入框选（再按热键取消）", self.delay_left), true, false, 1500);
+        }
+    }
+
+    fn apply_overlay_cursor(&self) {
+        let id = match &self.mode {
+            Mode::Select { selection: Some(_), tool, .. } if *tool != AnnotTool::None => IDC_CROSS,
+            Mode::Select { selection: Some(_), .. } => match self.cursor_handle {
+                Some(Handle::Move) => IDC_SIZEALL,
+                Some(Handle::NW | Handle::SE) => IDC_SIZENWSE,
+                Some(Handle::NE | Handle::SW) => IDC_SIZENESW,
+                Some(Handle::N | Handle::S) => IDC_SIZENS,
+                Some(Handle::E | Handle::W) => IDC_SIZEWE,
+                None => IDC_CROSS,
+            },
+            _ => IDC_CROSS,
+        };
+        unsafe {
+            if let Ok(cur) = LoadCursorW(None, id) {
+                SetCursor(Some(cur));
+            } else if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
+                SetCursor(Some(cur));
+            }
+        }
+    }
+
     fn start_select(&mut self) {
         self.cancel_all();
         unsafe {
             let _ = KillTimer(Some(self.host), TIMER_TOAST);
         }
         UiWindows::hide(self.ui.toast);
+        self.toast_path = None;
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
@@ -532,12 +699,17 @@ impl ShotApp {
         let snap_rects = capture::enum_snap_rects(self.full, &ignore);
         let snap_rect = find_snap(&snap_rects, pt.x, pt.y);
 
+        self.cursor_handle = None;
         self.mode = Mode::Select {
             frozen,
             snap_rects,
             snap_rect,
             selection: None,
             drag: None,
+            hover_pt: Some((pt.x, pt.y)),
+            tool: AnnotTool::None,
+            annotations: Vec::new(),
+            active_annot: None,
         };
         self.ui.pass_through(false);
         UiWindows::show_at(self.ui.overlay, self.full);
@@ -581,6 +753,10 @@ impl ShotApp {
             snap_rect,
             selection: None,
             drag: None,
+            hover_pt: Some((pt.x, pt.y)),
+            tool: AnnotTool::None,
+            annotations: Vec::new(),
+            active_annot: None,
         };
         UiWindows::show_at(self.ui.overlay, mon);
         unsafe {
@@ -593,11 +769,23 @@ impl ShotApp {
         let sx = self.full.x + lx;
         let sy = self.full.y + ly;
 
-        if let Mode::Select { selection, drag, .. } = &mut self.mode {
+        if let Mode::Select { selection, drag, tool, annotations, active_annot, .. } = &mut self.mode {
             if let Some(sel) = *selection {
-                if let Some(handle) = ui::hit_selection(sel, sx, sy) {
+                if *tool != AnnotTool::None && sel.contains(sx, sy) {
+                    let kind = match *tool {
+                        AnnotTool::Rect => AnnotKind::Rect,
+                        AnnotTool::Arrow => AnnotKind::Arrow,
+                        AnnotTool::Mosaic => AnnotKind::Mosaic,
+                        AnnotTool::None => unreachable!(),
+                    };
+                    *drag = Some(DragKind::Draw { kind, ax: sx, ay: sy });
+                    *active_annot = Some(Annotation { kind, x0: sx, y0: sy, x1: sx, y1: sy });
+                } else if let Some(handle) = ui::hit_selection(sel, sx, sy) {
                     *drag = Some(DragKind::Adjust { handle, orig: sel, ax: sx, ay: sy });
                 } else {
+                    annotations.clear();
+                    *active_annot = None;
+                    *tool = AnnotTool::None;
                     *selection = None;
                     *drag = Some(DragKind::Create { ax: sx, ay: sy });
                 }
@@ -616,8 +804,13 @@ impl ShotApp {
         let sy = self.full.y + ly;
         let full = self.full;
         let mut dirty = false;
+        let mut next_cursor: Option<Handle> = None;
 
-        if let Mode::Select { snap_rects, snap_rect, selection, drag, .. } = &mut self.mode {
+        if let Mode::Select { snap_rects, snap_rect, selection, drag, hover_pt, active_annot, .. } =
+            &mut self.mode
+        {
+            let prev_pt = *hover_pt;
+            *hover_pt = Some((sx, sy));
             match *drag {
                 Some(DragKind::Create { ax, ay }) => {
                     let r = Rect::from_points(ax, ay, sx, sy, full);
@@ -630,18 +823,33 @@ impl ShotApp {
                     let dx = sx - ax;
                     let dy = sy - ay;
                     *selection = Some(apply_drag(orig, handle, dx, dy, full));
+                    next_cursor = Some(handle);
                     dirty = true;
                 }
+                Some(DragKind::Draw { kind, ax, ay }) => {
+                    if let Some(sel) = *selection {
+                        let cx = sx.clamp(sel.x, sel.x + sel.w - 1);
+                        let cy = sy.clamp(sel.y, sel.y + sel.h - 1);
+                        *active_annot = Some(Annotation { kind, x0: ax, y0: ay, x1: cx, y1: cy });
+                        dirty = true;
+                    }
+                }
                 None => {
-                    if selection.is_none() {
+                    if let Some(sel) = *selection {
+                        next_cursor = ui::hit_selection(sel, sx, sy);
+                    } else {
                         let new_snap = find_snap(snap_rects, sx, sy);
-                        if new_snap != *snap_rect {
+                        if new_snap != *snap_rect || prev_pt != *hover_pt {
                             *snap_rect = new_snap;
                             dirty = true;
                         }
                     }
                 }
             }
+        }
+        if next_cursor != self.cursor_handle {
+            self.cursor_handle = next_cursor;
+            self.apply_overlay_cursor();
         }
 
         if dirty {
@@ -656,23 +864,40 @@ impl ShotApp {
         let sx = self.full.x + lx;
         let sy = self.full.y + ly;
         let full = self.full;
+        let mut remembered: Option<Rect> = None;
 
-        if let Mode::Select { snap_rect, selection, drag, .. } = &mut self.mode {
+        if let Mode::Select { snap_rect, selection, drag, annotations, active_annot, .. } =
+            &mut self.mode
+        {
             if let Some(kind) = drag.take() {
-                if let DragKind::Create { ax, ay } = kind {
-                    let dist = (sx - ax).abs().max((sy - ay).abs());
-                    if dist < 6 {
-                        if let Some(sr) = *snap_rect {
-                            *selection = Some(sr);
-                        }
-                    } else {
-                        let r = Rect::from_points(ax, ay, sx, sy, full);
-                        if r.w >= 8 && r.h >= 8 {
-                            *selection = Some(r);
+                match kind {
+                    DragKind::Create { ax, ay } => {
+                        let dist = (sx - ax).abs().max((sy - ay).abs());
+                        if dist < 6 {
+                            if let Some(sr) = *snap_rect {
+                                *selection = Some(sr);
+                            }
+                        } else {
+                            let r = Rect::from_points(ax, ay, sx, sy, full);
+                            if r.w >= 8 && r.h >= 8 {
+                                *selection = Some(r);
+                            }
                         }
                     }
+                    DragKind::Draw { .. } => {
+                        if let Some(ann) = active_annot.take() {
+                            if (ann.x1 - ann.x0).abs().max((ann.y1 - ann.y0).abs()) >= 4 {
+                                annotations.push(ann);
+                            }
+                        }
+                    }
+                    DragKind::Adjust { .. } => {}
                 }
             }
+            remembered = *selection;
+        }
+        if let Some(r) = remembered {
+            self.last_selection = Some(r);
         }
         self.redraw_select();
     }
@@ -680,12 +905,36 @@ impl ShotApp {
     fn redraw_select(&mut self) {
         let full = self.full;
         let scale = self.scale;
-        let toolbar_sel = match &self.mode {
-            Mode::Select { frozen, snap_rect, selection, drag, .. } => {
-                self.ui.render_select(full, frozen, *selection, *snap_rect, scale);
-                if drag.is_none() { *selection } else { None }
+        let (toolbar_sel, active_tool, can_undo) = match &self.mode {
+            Mode::Select {
+                frozen,
+                snap_rect,
+                selection,
+                drag,
+                hover_pt,
+                tool,
+                annotations,
+                active_annot,
+                ..
+            } => {
+                let mut draw_list: Vec<Annotation> = Vec::with_capacity(annotations.len() + 1);
+                draw_list.extend_from_slice(annotations);
+                if let Some(cur) = active_annot {
+                    draw_list.push(*cur);
+                }
+                self.ui.render_select(
+                    full,
+                    frozen,
+                    *selection,
+                    *snap_rect,
+                    if selection.is_none() { *hover_pt } else { None },
+                    &draw_list,
+                    scale,
+                );
+                let show_tb = if drag.is_none() { *selection } else { None };
+                (show_tb, *tool, !annotations.is_empty())
             }
-            _ => None,
+            _ => (None, AnnotTool::None, false),
         };
         if let Some(sel) = toolbar_sel {
             let r = ui::toolbar_rect_screen(sel, full, scale);
@@ -697,7 +946,12 @@ impl ShotApp {
                 scale,
                 true,
             ) {
-                let mut app = ToolbarApp { format: self.cfg.save_format, clicked: None };
+                let mut app = ToolbarApp {
+                    active_tool,
+                    can_undo,
+                    format: self.cfg.save_format,
+                    clicked: None,
+                };
                 panel.present_force(&mut app);
             }
             UiWindows::show_at(self.ui.toolbar, r);
@@ -727,8 +981,12 @@ impl ShotApp {
     fn on_toolbar_mouse(&mut self, msg: u32, x: i32, y: i32) {
         let mut action = None;
         let fmt = self.cfg.save_format;
+        let (active_tool, can_undo) = match &self.mode {
+            Mode::Select { tool, annotations, .. } => (*tool, !annotations.is_empty()),
+            _ => return,
+        };
         if let Some(panel) = self.toolbar_panel.as_mut() {
-            let mut app = ToolbarApp { format: fmt, clicked: None };
+            let mut app = ToolbarApp { active_tool, can_undo, format: fmt, clicked: None };
             match msg {
                 WM_MOUSEMOVE => panel.pointer_move(x, y, &mut app),
                 WM_LBUTTONDOWN => panel.pointer_down(x, y, &mut app),
@@ -742,24 +1000,64 @@ impl ShotApp {
                 Mode::Select { selection: Some(s), .. } => *s,
                 _ => return,
             };
+            let toggle_tool = |cur: AnnotTool, target: AnnotTool| {
+                if cur == target { AnnotTool::None } else { target }
+            };
             match act {
-                ToolbarAction::AutoScroll => self.start_scroll(sel, true),
-                ToolbarAction::ManualScroll => self.start_scroll(sel, false),
+                ToolbarAction::AnnotRect => {
+                    if let Mode::Select { tool, .. } = &mut self.mode {
+                        *tool = toggle_tool(*tool, AnnotTool::Rect);
+                    }
+                    self.redraw_select();
+                }
+                ToolbarAction::AnnotArrow => {
+                    if let Mode::Select { tool, .. } = &mut self.mode {
+                        *tool = toggle_tool(*tool, AnnotTool::Arrow);
+                    }
+                    self.redraw_select();
+                }
+                ToolbarAction::AnnotMosaic => {
+                    if let Mode::Select { tool, .. } = &mut self.mode {
+                        *tool = toggle_tool(*tool, AnnotTool::Mosaic);
+                    }
+                    self.redraw_select();
+                }
+                ToolbarAction::Undo => {
+                    if let Mode::Select { annotations, .. } = &mut self.mode {
+                        annotations.pop();
+                    }
+                    self.redraw_select();
+                }
+                ToolbarAction::AutoScroll => {
+                    self.last_selection = Some(sel);
+                    self.start_scroll(sel, true);
+                }
+                ToolbarAction::ManualScroll => {
+                    self.last_selection = Some(sel);
+                    self.start_scroll(sel, false);
+                }
+                ToolbarAction::DelayShot => {
+                    let picked = ui::show_delay_menu(self.ui.toolbar);
+                    if let Some(secs) = picked {
+                        self.start_delay_shot(secs);
+                    } else {
+                        unsafe {
+                            let _ = SetForegroundWindow(self.ui.overlay);
+                        }
+                        let r = ui::toolbar_rect_screen(sel, self.full, self.scale);
+                        UiWindows::show_at(self.ui.toolbar, r);
+                    }
+                }
                 ToolbarAction::ScanQr => self.scan_qr_and_close(sel),
                 ToolbarAction::PickFormat => {
                     if let Some(picked) = ui::show_format_menu(self.ui.toolbar, self.cfg.save_format) {
                         self.set_save_format(picked);
-                        if let Some(panel) = self.toolbar_panel.as_mut() {
-                            let mut app = ToolbarApp { format: picked, clicked: None };
-                            panel.present_force(&mut app);
-                        }
                     }
                     unsafe {
                         let _ = SetForegroundWindow(self.ui.overlay);
                     }
                     // SetForegroundWindow(overlay) 会把 overlay 提到 toolbar 之上，必须重新置顶 toolbar
-                    let r = ui::toolbar_rect_screen(sel, self.full, self.scale);
-                    UiWindows::show_at(self.ui.toolbar, r);
+                    self.redraw_select();
                 }
                 ToolbarAction::Save => self.save_selection_and_close(sel),
                 ToolbarAction::SaveAs => self.save_as_selection_and_close(sel),
@@ -773,24 +1071,94 @@ impl ShotApp {
         const VK_S: u32 = b'S' as u32;
         const VK_M: u32 = b'M' as u32;
         const VK_C: u32 = b'C' as u32;
+        const VK_Z: u32 = b'Z' as u32;
+        const VK_Q: u32 = b'Q' as u32;
+        const VK_A: u32 = b'A' as u32;
+        const VK_R: u32 = b'R' as u32;
+        const VK_0: u32 = b'0' as u32;
+        const VK_1: u32 = b'1' as u32;
+        const VK_OEM_PLUS: u32 = 0xBB;
+        const VK_OEM_MINUS: u32 = 0xBD;
         let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+        let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
 
         match &self.mode {
             Mode::Select { selection, .. } => {
                 let sel = *selection;
                 if vk == VK_ESCAPE.0 as u32 {
                     self.cancel_all();
-                } else if vk == VK_RETURN.0 as u32 {
+                } else if vk == VK_RETURN.0 as u32 || (ctrl && vk == VK_C) {
                     if let Some(r) = sel {
                         self.copy_selection_and_close(r);
                     }
-                } else if vk == VK_S {
+                } else if ctrl && vk == VK_S {
                     if let Some(r) = sel {
+                        self.save_selection_and_close(r);
+                    }
+                } else if ctrl && vk == VK_Z {
+                    if let Mode::Select { annotations, .. } = &mut self.mode {
+                        if annotations.pop().is_some() {
+                            self.redraw_select();
+                        }
+                    }
+                } else if !ctrl && vk == VK_C && sel.is_none() {
+                    self.copy_color_under_cursor();
+                } else if !ctrl && vk == VK_A {
+                    let full = self.full;
+                    if let Mode::Select { selection, .. } = &mut self.mode {
+                        *selection = Some(full);
+                    }
+                    self.last_selection = Some(full);
+                    self.redraw_select();
+                } else if !ctrl && vk == VK_R {
+                    if let Some(last) = self.last_selection {
+                        let clamped = last.clamp_into(self.full);
+                        if clamped.w >= 8 && clamped.h >= 8 {
+                            if let Mode::Select { selection, .. } = &mut self.mode {
+                                *selection = Some(clamped);
+                            }
+                            self.redraw_select();
+                        }
+                    }
+                } else if !ctrl && vk == VK_Q {
+                    if let Some(r) = sel {
+                        self.scan_qr_and_close(r);
+                    }
+                } else if !ctrl && vk == VK_S {
+                    if let Some(r) = sel {
+                        self.last_selection = Some(r);
                         self.start_scroll(r, true);
                     }
-                } else if vk == VK_M {
+                } else if !ctrl && vk == VK_M {
                     if let Some(r) = sel {
+                        self.last_selection = Some(r);
                         self.start_scroll(r, false);
+                    }
+                } else if let Some(r) = sel {
+                    let step = if shift { 10 } else { 1 };
+                    let (dx, dy) = match vk {
+                        v if v == VK_LEFT.0 as u32 => (-step, 0),
+                        v if v == VK_RIGHT.0 as u32 => (step, 0),
+                        v if v == VK_UP.0 as u32 => (0, -step),
+                        v if v == VK_DOWN.0 as u32 => (0, step),
+                        _ => (0, 0),
+                    };
+                    if dx != 0 || dy != 0 {
+                        let next = if ctrl {
+                            Rect::new(
+                                r.x,
+                                r.y,
+                                (r.w + dx).clamp(16, (self.full.x + self.full.w - r.x).max(16)),
+                                (r.h + dy).clamp(16, (self.full.y + self.full.h - r.y).max(16)),
+                            )
+                        } else {
+                            Rect::new(r.x + dx, r.y + dy, r.w, r.h).clamp_into(self.full)
+                        };
+                        if let Mode::Select { selection, .. } = &mut self.mode {
+                            *selection = Some(next);
+                        }
+                        self.last_selection = Some(next);
+                        self.redraw_select();
                     }
                 }
             }
@@ -808,10 +1176,72 @@ impl ShotApp {
                     self.preview_copy();
                 } else if ctrl && vk == VK_S {
                     self.preview_save();
+                } else if vk == VK_HOME.0 as u32 {
+                    self.scroll_preview_to(0);
+                } else if vk == VK_END.0 as u32 {
+                    self.scroll_preview_to(i32::MAX);
+                } else if vk == VK_PRIOR.0 as u32 {
+                    self.scroll_preview_xy(0, -480);
+                } else if vk == VK_NEXT.0 as u32 {
+                    self.scroll_preview_xy(0, 480);
+                } else if vk == VK_UP.0 as u32 {
+                    self.scroll_preview_xy(0, -80);
+                } else if vk == VK_DOWN.0 as u32 {
+                    self.scroll_preview_xy(0, 80);
+                } else if vk == VK_Q && !ctrl {
+                    self.preview_scan_qr();
+                } else if vk == VK_0 {
+                    self.set_preview_zoom(None);
+                } else if vk == VK_1 && !ctrl {
+                    self.set_preview_zoom(Some(1.0));
+                } else if ctrl && vk == VK_OEM_PLUS {
+                    self.step_preview_zoom(1.25);
+                } else if ctrl && vk == VK_OEM_MINUS {
+                    self.step_preview_zoom(1.0 / 1.25);
                 }
             }
             _ => {}
         }
+    }
+
+    fn copy_color_under_cursor(&mut self) {
+        let sampled = match &self.mode {
+            Mode::Select { frozen, hover_pt: Some((hx, hy)), .. } => {
+                let w = self.full.w.max(1) as usize;
+                let h = self.full.h.max(1) as usize;
+                let lx = (*hx - self.full.x).clamp(0, w as i32 - 1) as usize;
+                let ly = (*hy - self.full.y).clamp(0, h as i32 - 1) as usize;
+                let idx = (ly * w + lx) * 4;
+                if idx + 2 < frozen.len() {
+                    Some((frozen[idx + 2], frozen[idx + 1], frozen[idx]))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let Some((r, g, b)) = sampled else {
+            return;
+        };
+        let hex = format!("#{:02X}{:02X}{:02X}", r, g, b);
+        self.cancel_all();
+        if crate::win::set_clipboard_text(&hex) {
+            self.show_toast("已复制颜色值", &format!("{hex}  RGB({r}, {g}, {b})"), true);
+        } else {
+            self.show_toast("复制失败", "剪贴板写入失败", false);
+        }
+    }
+
+    fn crop_selection_with_annotations(&self, sel: Rect) -> Option<Vec<u8>> {
+        let (frozen, annotations) = match &self.mode {
+            Mode::Select { frozen, annotations, .. } => (frozen, annotations),
+            _ => return None,
+        };
+        let mut pixels = capture::crop_bgra(frozen, self.full, sel)?;
+        if !annotations.is_empty() {
+            ui::draw_annotations_bgra(&mut pixels, sel, None, annotations, self.scale);
+        }
+        Some(pixels)
     }
 
     fn scan_qr_and_close(&mut self, sel: Rect) {
@@ -849,14 +1279,11 @@ impl ShotApp {
     }
 
     fn copy_selection_and_close(&mut self, sel: Rect) {
-        let pixels = match &self.mode {
-            Mode::Select { frozen, .. } => capture::crop_bgra(frozen, self.full, sel),
-            _ => None,
-        };
-        let Some(pixels) = pixels else {
+        let Some(pixels) = self.crop_selection_with_annotations(sel) else {
             self.cancel_all();
             return;
         };
+        self.last_selection = Some(sel);
         let ok = capture::copy_bgra_to_clipboard(&pixels, sel.w as u32, sel.h as u32);
         self.cancel_all();
         if ok {
@@ -867,54 +1294,49 @@ impl ShotApp {
     }
 
     fn save_selection_and_close(&mut self, sel: Rect) {
-        let pixels = match &self.mode {
-            Mode::Select { frozen, .. } => capture::crop_bgra(frozen, self.full, sel),
-            _ => None,
-        };
-        let Some(pixels) = pixels else {
+        let Some(pixels) = self.crop_selection_with_annotations(sel) else {
             self.cancel_all();
             return;
         };
+        self.last_selection = Some(sel);
         let fmt = self.cfg.save_format;
         let dir = self.cfg.save_dir_resolved();
         let path = capture::next_save_path(&dir, false, fmt);
         let res = capture::save_image(&path, &pixels, sel.w as u32, sel.h as u32, fmt);
         self.cancel_all();
         match res {
-            Ok(()) => self.show_toast(
+            Ok(()) => self.show_save_toast(
                 &format!("已保存 ({})", fmt.label()),
                 &save_toast_detail(sel.w as u32, sel.h as u32, &path),
-                true,
+                &path,
             ),
             Err(e) => self.show_toast("保存失败", &e, false),
         }
     }
 
     fn save_as_selection_and_close(&mut self, sel: Rect) {
-        let pixels = match &self.mode {
-            Mode::Select { frozen, .. } => capture::crop_bgra(frozen, self.full, sel),
-            _ => None,
-        };
-        let Some(pixels) = pixels else {
+        let Some(pixels) = self.crop_selection_with_annotations(sel) else {
             self.cancel_all();
             return;
         };
-        let fmt = self.cfg.save_format;
         let init_dir = self.cfg.save_as_dir_resolved();
-        let Some(path) = capture::pick_save_as_path(self.ui.overlay, &init_dir, false, fmt) else {
+        let Some(path) = capture::pick_save_as_path(self.ui.overlay, &init_dir, false, self.cfg.save_format) else {
             unsafe {
                 let _ = SetForegroundWindow(self.ui.overlay);
             }
+            self.redraw_select();
             return;
         };
+        self.last_selection = Some(sel);
+        let fmt = capture::format_for_path(&path, self.cfg.save_format);
         self.remember_save_as_dir(&path);
         let res = capture::save_image(&path, &pixels, sel.w as u32, sel.h as u32, fmt);
         self.cancel_all();
         match res {
-            Ok(()) => self.show_toast(
+            Ok(()) => self.show_save_toast(
                 &format!("已另存为 ({})", fmt.label()),
                 &save_toast_detail(sel.w as u32, sel.h as u32, &path),
-                true,
+                &path,
             ),
             Err(e) => self.show_toast("保存失败", &e, false),
         }
@@ -1436,24 +1858,62 @@ impl ShotApp {
             self.show_toast("未捕获到内容", "请重试滚动长截图", false);
             return;
         }
-        let (px, w, h) = st.stitcher.canvas();
-        let pixels = px.to_vec();
-        drop(st);
+        // 直接移交画布所有权，避免进入预览时双倍峰值内存
+        let (pixels, w, h) = st.stitcher.into_canvas();
 
         let scale = self.scale;
         let bar_h = (PREVIEW_BAR_LOG_H * scale) as i32;
-        let win_w = (w as i32 + 28).clamp((560.0 * scale) as i32, (self.full.w - 100).max(560));
-        let win_h = (h as i32 + bar_h + 44).clamp((340.0 * scale) as i32, (self.full.h - 90).max(340));
+        let win_w = (w as i32 + 28).clamp((620.0 * scale) as i32, (self.full.w - 100).max(620));
+        let win_h = (h as i32 + bar_h + 44).clamp((360.0 * scale) as i32, (self.full.h - 90).max(360));
         let wx = self.full.x + (self.full.w - win_w) / 2;
         let wy = self.full.y + (self.full.h - win_h) / 2;
 
         UiWindows::show_at(self.ui.preview, Rect::new(wx, wy, win_w, win_h));
         let (cw, ch) = client_size(self.ui.preview);
-        // 打开预览时一次性预缩放长图到缓存 Dib，滚动全程 BitBlt
-        self.preview_cache = PreviewCache::build(&pixels, w, h, cw);
-        self.mode = Mode::Preview { pixels, w, h, scroll_y: 0 };
+        self.preview_cache = PreviewCache::build(&pixels, w, h, cw, None);
+        self.mode = Mode::Preview {
+            pixels,
+            w,
+            h,
+            scroll_x: 0,
+            scroll_y: 0,
+            zoom: None,
+            dragging_sb: false,
+        };
+        self.layout_preview_bar(cw, ch, bar_h, true);
+        unsafe {
+            let _ = ShowWindow(self.ui.preview, SW_SHOW);
+            let _ = SetForegroundWindow(self.ui.preview);
+            let _ = InvalidateRect(Some(self.ui.preview), None, false);
+        }
+    }
 
-        let log_w = cw as f32 / scale;
+    fn layout_preview(&mut self) {
+        if !matches!(&self.mode, Mode::Preview { .. }) {
+            return;
+        }
+        let (cw, ch) = client_size(self.ui.preview);
+        let bar_h = (PREVIEW_BAR_LOG_H * self.scale) as i32;
+        if let Mode::Preview { pixels, w, h, scroll_x, scroll_y, zoom, .. } = &mut self.mode {
+            if let Some(cache) = self.preview_cache.as_mut() {
+                cache.sync(pixels, *w, *h, cw, *zoom);
+                *scroll_x = (*scroll_x).clamp(0, cache.max_scroll_x(cw));
+                *scroll_y = (*scroll_y).clamp(0, cache.max_scroll(ch, bar_h));
+            }
+        }
+        self.layout_preview_bar(cw, ch, bar_h, true);
+        unsafe {
+            let _ = InvalidateRect(Some(self.ui.preview), None, false);
+        }
+    }
+
+    fn layout_preview_bar(&mut self, cw: i32, ch: i32, bar_h: i32, force: bool) {
+        let (w, h, zoom) = match &self.mode {
+            Mode::Preview { w, h, zoom, .. } => (*w, *h, *zoom),
+            _ => return,
+        };
+        let scale = self.scale;
+        let log_w = (cw as f32 / scale).max(1.0);
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::MoveWindow(
                 self.ui.preview_bar,
@@ -1475,27 +1935,85 @@ impl ShotApp {
             let mut app = PreviewBarApp {
                 img_w: w,
                 img_h: h,
+                zoom_pct: zoom.map(|z| (z * 100.0).round() as u32).unwrap_or(0),
                 format: self.cfg.save_format,
                 clicked: None,
             };
-            panel.present_force(&mut app);
+            if force {
+                panel.present_force(&mut app);
+            } else {
+                panel.render(&mut app);
+            }
         }
+    }
+
+    fn set_preview_zoom(&mut self, next_zoom: Option<f32>) {
+        let (cw, ch) = client_size(self.ui.preview);
+        let bar_h = (PREVIEW_BAR_LOG_H * self.scale) as i32;
+        let clamped = next_zoom.map(|z| z.clamp(0.25, 4.0));
+        if let Mode::Preview { pixels, w, h, scroll_x, scroll_y, zoom, .. } = &mut self.mode {
+            let old_scale = self.preview_cache.as_ref().map(|c| c.scale_factor).unwrap_or(1.0).max(0.01);
+            let view_h = (ch - bar_h).max(1);
+            let center_src_y = (*scroll_y as f64 + view_h as f64 * 0.5) / old_scale;
+            *zoom = clamped;
+            if let Some(cache) = self.preview_cache.as_mut() {
+                cache.sync(pixels, *w, *h, cw, *zoom);
+                let new_scale = cache.scale_factor;
+                *scroll_y = ((center_src_y * new_scale) - view_h as f64 * 0.5)
+                    .round()
+                    .clamp(0.0, cache.max_scroll(ch, bar_h) as f64) as i32;
+                *scroll_x = (*scroll_x).clamp(0, cache.max_scroll_x(cw));
+            }
+        }
+        self.layout_preview_bar(cw, ch, bar_h, true);
         unsafe {
-            let _ = ShowWindow(self.ui.preview, SW_SHOW);
-            let _ = SetForegroundWindow(self.ui.preview);
             let _ = InvalidateRect(Some(self.ui.preview), None, false);
+        }
+    }
+
+    fn step_preview_zoom(&mut self, factor: f32) {
+        let cur = self.preview_cache.as_ref().map(|c| c.scale_factor as f32).unwrap_or(1.0);
+        self.set_preview_zoom(Some((cur * factor).clamp(0.25, 4.0)));
+    }
+
+    fn preview_scan_qr(&mut self) {
+        let results = match &self.mode {
+            Mode::Preview { pixels, w, h, .. } => capture::decode_qr_bgra(pixels, *w, *h),
+            _ => return,
+        };
+        if results.is_empty() {
+            self.show_toast("未识别到二维码", "当前长图中未找到二维码", false);
+            return;
+        }
+        let joined = results.join("\n");
+        if crate::win::set_clipboard_text(&joined) {
+            let title = if results.len() == 1 {
+                "已识别二维码并复制".to_string()
+            } else {
+                format!("已识别 {} 个二维码并复制", results.len())
+            };
+            let first = &results[0];
+            let preview: String = if first.chars().count() > 28 {
+                format!("{}...", first.chars().take(28).collect::<String>())
+            } else {
+                first.clone()
+            };
+            self.show_toast(&title, &preview, true);
+        } else {
+            self.show_toast("复制失败", "剪贴板写入失败", false);
         }
     }
 
     fn on_preview_bar_mouse(&mut self, msg: u32, x: i32, y: i32) {
         let mut action = None;
-        let (w, h) = match &self.mode {
-            Mode::Preview { w, h, .. } => (*w, *h),
+        let (w, h, zoom) = match &self.mode {
+            Mode::Preview { w, h, zoom, .. } => (*w, *h, *zoom),
             _ => return,
         };
         let fmt = self.cfg.save_format;
+        let zoom_pct = zoom.map(|z| (z * 100.0).round() as u32).unwrap_or(0);
         if let Some(panel) = self.preview_bar_panel.as_mut() {
-            let mut app = PreviewBarApp { img_w: w, img_h: h, format: fmt, clicked: None };
+            let mut app = PreviewBarApp { img_w: w, img_h: h, zoom_pct, format: fmt, clicked: None };
             match msg {
                 WM_MOUSEMOVE => panel.pointer_move(x, y, &mut app),
                 WM_LBUTTONDOWN => panel.pointer_down(x, y, &mut app),
@@ -1506,13 +2024,22 @@ impl ShotApp {
         }
         if let Some(act) = action {
             match act {
+                PreviewBarAction::ZoomOut => self.step_preview_zoom(1.0 / 1.25),
+                PreviewBarAction::ZoomIn => self.step_preview_zoom(1.25),
+                PreviewBarAction::ZoomReset => {
+                    if zoom.is_none() {
+                        self.set_preview_zoom(Some(1.0));
+                    } else {
+                        self.set_preview_zoom(None);
+                    }
+                }
+                PreviewBarAction::ScanQr => self.preview_scan_qr(),
                 PreviewBarAction::PickFormat => {
                     if let Some(picked) = ui::show_format_menu(self.ui.preview, self.cfg.save_format) {
                         self.set_save_format(picked);
-                        if let Some(panel) = self.preview_bar_panel.as_mut() {
-                            let mut app = PreviewBarApp { img_w: w, img_h: h, format: picked, clicked: None };
-                            panel.present_force(&mut app);
-                        }
+                        let (cw, ch) = client_size(self.ui.preview);
+                        let bar_h = (PREVIEW_BAR_LOG_H * self.scale) as i32;
+                        self.layout_preview_bar(cw, ch, bar_h, true);
                     }
                 }
                 PreviewBarAction::Copy => self.preview_copy(),
@@ -1523,7 +2050,28 @@ impl ShotApp {
         }
     }
 
-    fn scroll_preview(&mut self, delta: i32) {
+    fn scroll_preview_xy(&mut self, dx: i32, dy: i32) {
+        let (cw, ch) = client_size(self.ui.preview);
+        let bar_h = (PREVIEW_BAR_LOG_H * self.scale) as i32;
+        let (max_x, max_y) = self
+            .preview_cache
+            .as_ref()
+            .map(|c| (c.max_scroll_x(cw), c.max_scroll(ch, bar_h)))
+            .unwrap_or((0, 0));
+        if let Mode::Preview { scroll_x, scroll_y, .. } = &mut self.mode {
+            let nx = (*scroll_x + dx).clamp(0, max_x);
+            let ny = (*scroll_y + dy).clamp(0, max_y);
+            if nx != *scroll_x || ny != *scroll_y {
+                *scroll_x = nx;
+                *scroll_y = ny;
+                unsafe {
+                    let _ = InvalidateRect(Some(self.ui.preview), None, false);
+                }
+            }
+        }
+    }
+
+    fn scroll_preview_to(&mut self, target_y: i32) {
         let (_cw, ch) = client_size(self.ui.preview);
         let bar_h = (PREVIEW_BAR_LOG_H * self.scale) as i32;
         let max_s = self
@@ -1532,7 +2080,7 @@ impl ShotApp {
             .map(|c| c.max_scroll(ch, bar_h))
             .unwrap_or(0);
         if let Mode::Preview { scroll_y, .. } = &mut self.mode {
-            let next = (*scroll_y + delta).clamp(0, max_s);
+            let next = target_y.clamp(0, max_s);
             if next != *scroll_y {
                 *scroll_y = next;
                 unsafe {
@@ -1573,10 +2121,10 @@ impl ShotApp {
         if let Some((w, h, path, saved)) = res {
             self.cancel_all();
             match saved {
-                Ok(()) => self.show_toast(
+                Ok(()) => self.show_save_toast(
                     &format!("长截图已保存 ({})", fmt.label()),
                     &save_toast_detail(w, h, &path),
-                    true,
+                    &path,
                 ),
                 Err(e) => self.show_toast("保存失败", &e, false),
             }
@@ -1584,11 +2132,11 @@ impl ShotApp {
     }
 
     fn preview_save_as(&mut self) {
-        let fmt = self.cfg.save_format;
         let init_dir = self.cfg.save_as_dir_resolved();
-        let Some(path) = capture::pick_save_as_path(self.ui.preview, &init_dir, true, fmt) else {
+        let Some(path) = capture::pick_save_as_path(self.ui.preview, &init_dir, true, self.cfg.save_format) else {
             return;
         };
+        let fmt = capture::format_for_path(&path, self.cfg.save_format);
         self.remember_save_as_dir(&path);
         let res = match &self.mode {
             Mode::Preview { pixels, w, h, .. } => {
@@ -1599,10 +2147,10 @@ impl ShotApp {
         if let Some((w, h, saved)) = res {
             self.cancel_all();
             match saved {
-                Ok(()) => self.show_toast(
+                Ok(()) => self.show_save_toast(
                     &format!("长截图已另存为 ({})", fmt.label()),
                     &save_toast_detail(w, h, &path),
-                    true,
+                    &path,
                 ),
                 Err(e) => self.show_toast("保存失败", &e, false),
             }
@@ -1615,9 +2163,9 @@ impl ShotApp {
         unsafe {
             let mut ps = std::mem::zeroed();
             let hdc = BeginPaint(self.ui.preview, &mut ps);
-            if let Mode::Preview { scroll_y, .. } = &self.mode {
+            if let Mode::Preview { pixels, w, h, scroll_x, scroll_y, .. } = &self.mode {
                 if let Some(cache) = self.preview_cache.as_mut() {
-                    cache.paint(hdc, cw, ch, bar_h, *scroll_y);
+                    cache.paint(hdc, pixels, *w, *h, cw, ch, bar_h, *scroll_x, *scroll_y);
                 }
             }
             let _ = EndPaint(self.ui.preview, &ps);
@@ -1625,6 +2173,16 @@ impl ShotApp {
     }
 
     fn show_toast(&mut self, title: &str, detail: &str, ok: bool) {
+        self.toast_path = None;
+        self.show_toast_raw(title, detail, ok, false, 2000);
+    }
+
+    fn show_save_toast(&mut self, title: &str, detail: &str, path: &std::path::Path) {
+        self.toast_path = Some(path.to_path_buf());
+        self.show_toast_raw(title, detail, true, true, 3500);
+    }
+
+    fn show_toast_raw(&mut self, title: &str, detail: &str, ok: bool, clickable: bool, ms: u32) {
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
@@ -1645,13 +2203,14 @@ impl ShotApp {
             title: title.into(),
             detail: detail.into(),
             ok,
+            clickable,
         };
         panel.present_force(&mut app);
         let (tw, th) = panel.phys_size();
         let r = Rect::new(mon.x + mon.w - tw - 20, mon.y + mon.h - th - 52, tw, th);
         UiWindows::show_at(self.ui.toast, r);
         unsafe {
-            SetTimer(Some(self.host), TIMER_TOAST, 2000, None);
+            SetTimer(Some(self.host), TIMER_TOAST, ms, None);
         }
     }
 
@@ -1717,6 +2276,7 @@ impl ShotApp {
         self.scroll_panel = None;
         self.preview_bar_panel = None;
         self.preview_cache = None;
+        self.cursor_handle = None;
         self.mode = Mode::Idle;
         trim_working_set();
     }
@@ -1725,7 +2285,10 @@ impl ShotApp {
         self.cancel_all();
         unsafe {
             let _ = KillTimer(Some(self.host), TIMER_TOAST);
+            let _ = KillTimer(Some(self.host), TIMER_DELAY);
         }
+        self.delay_left = 0;
+        self.toast_path = None;
         UiWindows::hide(self.ui.toast);
         if self.hotkey_registered {
             unsafe {

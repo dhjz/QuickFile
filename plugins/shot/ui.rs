@@ -25,7 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, ULW_ALPHA, ULW_OPAQUE, UpdateLayeredWindow,
     WDA_EXCLUDEFROMCAPTURE, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME, WS_VISIBLE,
 };
 
 use super::config::SaveFormat;
@@ -110,9 +111,39 @@ pub enum Handle {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnnotTool {
+    None,
+    Rect,
+    Arrow,
+    Mosaic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnnotKind {
+    Rect,
+    Arrow,
+    Mosaic,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Annotation {
+    pub kind: AnnotKind,
+    /// 屏幕物理坐标
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolbarAction {
+    AnnotRect,
+    AnnotArrow,
+    AnnotMosaic,
+    Undo,
     AutoScroll,
     ManualScroll,
+    DelayShot,
     ScanQr,
     PickFormat,
     Save,
@@ -130,6 +161,10 @@ pub enum ScrollBarAction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewBarAction {
+    ZoomOut,
+    ZoomReset,
+    ZoomIn,
+    ScanQr,
     PickFormat,
     Copy,
     Save,
@@ -138,13 +173,13 @@ pub enum PreviewBarAction {
 }
 
 // 逻辑尺寸（实际物理尺寸会乘以显示器 DPI scale）
-pub const TOOLBAR_LOG_W: f32 = 740.0;
-pub const TOOLBAR_LOG_H: f32 = 52.0;
-pub const SCROLL_BAR_LOG_W: f32 = 600.0;
-pub const SCROLL_BAR_LOG_H: f32 = 62.0;
+pub const TOOLBAR_LOG_W: f32 = 620.0;
+pub const TOOLBAR_LOG_H: f32 = 44.0;
+pub const SCROLL_BAR_LOG_W: f32 = 520.0;
+pub const SCROLL_BAR_LOG_H: f32 = 54.0;
 pub const TOAST_LOG_W: f32 = 420.0;
 pub const TOAST_LOG_H: f32 = 68.0;
-pub const PREVIEW_BAR_LOG_H: f32 = 56.0;
+pub const PREVIEW_BAR_LOG_H: f32 = 48.0;
 
 /// 计算浮动工具条在屏幕物理坐标系中的位置。
 pub fn toolbar_rect_screen(sel: Rect, full: Rect, scale: f32) -> Rect {
@@ -411,6 +446,8 @@ impl CpuiPanel {
 // ---------- 四个 CPUI Offscreen App 定义 ----------
 
 pub struct ToolbarApp {
+    pub active_tool: AnnotTool,
+    pub can_undo: bool,
     pub format: SaveFormat,
     pub clicked: Option<ToolbarAction>,
 }
@@ -428,34 +465,57 @@ impl App for ToolbarApp {
                         .h_fill()
                         .bg(bg)
                         .border(1.0, border)
-                        .rounded(10)
+                        .rounded(9)
                         .px(6)
-                        .gap(4)
+                        .gap(3)
                         .items_center(),
                 )
                 .children(|ui| {
-                    if ui.button("自动滚动").icon(IconName::Play).clicked() {
+                    let b_rect = ui.button("").icon(IconName::WindowMaximize).icon_only().small().tooltip("矩形标注");
+                    let b_rect = if self.active_tool == AnnotTool::Rect { b_rect.primary() } else { b_rect };
+                    if b_rect.clicked() {
+                        self.clicked = Some(ToolbarAction::AnnotRect);
+                    }
+                    let b_arrow = ui.button("").icon(IconName::ArrowUpRight).icon_only().small().tooltip("箭头标注");
+                    let b_arrow = if self.active_tool == AnnotTool::Arrow { b_arrow.primary() } else { b_arrow };
+                    if b_arrow.clicked() {
+                        self.clicked = Some(ToolbarAction::AnnotArrow);
+                    }
+                    let b_mosaic = ui.button("").icon(IconName::Modules).icon_only().small().tooltip("马赛克打码");
+                    let b_mosaic = if self.active_tool == AnnotTool::Mosaic { b_mosaic.primary() } else { b_mosaic };
+                    if b_mosaic.clicked() {
+                        self.clicked = Some(ToolbarAction::AnnotMosaic);
+                    }
+                    if ui.button("").icon(IconName::Undo).icon_only().small().tooltip("撤销 (Ctrl+Z)").disabled(!self.can_undo).clicked() {
+                        self.clicked = Some(ToolbarAction::Undo);
+                    }
+                    ui.container(Style::row().w(1.0).h(18.0).bg(border).mx(2));
+                    if ui.button("自动").icon(IconName::Play).small().tooltip("自动滚动长截图 (S)").clicked() {
                         self.clicked = Some(ToolbarAction::AutoScroll);
                     }
-                    if ui.button("手动滚动").icon(IconName::ChevronDown).clicked() {
+                    if ui.button("手动").icon(IconName::ChevronDown).small().tooltip("手动滚动长截图 (M)").clicked() {
                         self.clicked = Some(ToolbarAction::ManualScroll);
                     }
-                    if ui.button("二维码").icon(IconName::Modules).clicked() {
+                    if ui.button("").icon(IconName::Timer).icon_only().small().tooltip("延时截图 (3s/5s)").clicked() {
+                        self.clicked = Some(ToolbarAction::DelayShot);
+                    }
+                    if ui.button("QR").small().tooltip("识别二维码 (Q)").clicked() {
                         self.clicked = Some(ToolbarAction::ScanQr);
                     }
-                    if ui.button(fmt_label).clicked() {
+                    ui.container(Style::row().w(1.0).h(18.0).bg(border).mx(2));
+                    if ui.button(fmt_label).small().tooltip("切换保存格式").clicked() {
                         self.clicked = Some(ToolbarAction::PickFormat);
                     }
-                    if ui.button("保存").icon(IconName::Save).clicked() {
+                    if ui.button("").icon(IconName::Save).icon_only().small().tooltip("保存 (Ctrl+S)").clicked() {
                         self.clicked = Some(ToolbarAction::Save);
                     }
-                    if ui.button("另存为").icon(IconName::FolderOpen).clicked() {
+                    if ui.button("").icon(IconName::FolderOpen).icon_only().small().tooltip("另存为").clicked() {
                         self.clicked = Some(ToolbarAction::SaveAs);
                     }
-                    if ui.button("复制").icon(IconName::Copy).primary().clicked() {
+                    if ui.button("复制").icon(IconName::Copy).primary().small().tooltip("复制 (Enter / Ctrl+C)").clicked() {
                         self.clicked = Some(ToolbarAction::Copy);
                     }
-                    if ui.button("取消").icon(IconName::Close).danger().clicked() {
+                    if ui.button("").icon(IconName::Close).icon_only().danger().small().tooltip("取消 (Esc)").clicked() {
                         self.clicked = Some(ToolbarAction::Cancel);
                     }
                 });
@@ -488,37 +548,37 @@ impl App for ScrollBarApp {
                         .h_fill()
                         .bg(bg)
                         .border(1.0, border)
-                        .rounded(10)
-                        .px(12)
-                        .gap(8)
+                        .rounded(9)
+                        .px(10)
+                        .gap(6)
                         .items_center(),
                 )
                 .children(|ui| {
                     ui.container(Style::row().w(8.0).h(8.0).rounded(999).bg(self.dot_color));
-                    ui.container(Style::column().gap(2)).children(|ui| {
-                        ui.text(&self.status_text).text_size(13.5).text_color(fg);
+                    ui.container(Style::column().gap(1)).children(|ui| {
+                        ui.text(&self.status_text).text_size(13.0).text_color(fg);
                         ui.text(format!("{} px · {} 帧", self.height, self.frames))
-                            .text_size(13.0)
+                            .text_size(12.5)
                             .text_color(muted);
                     });
                     ui.spacer();
                     if self.manual_only {
-                        if ui.button("切自动 (Space)").icon(IconName::Play).clicked() {
+                        if ui.button("切自动").icon(IconName::Play).small().clicked() {
                             self.clicked = Some(ScrollBarAction::TogglePause);
                         }
                     } else if self.paused {
-                        if ui.button("继续 (Space)").icon(IconName::Play).clicked() {
+                        if ui.button("继续").icon(IconName::Play).small().clicked() {
                             self.clicked = Some(ScrollBarAction::TogglePause);
                         }
                     } else {
-                        if ui.button("暂停 (Space)").icon(IconName::Pause).clicked() {
+                        if ui.button("暂停").icon(IconName::Pause).small().clicked() {
                             self.clicked = Some(ScrollBarAction::TogglePause);
                         }
                     }
-                    if ui.button("完成 (Enter)").icon(IconName::Stop).primary().clicked() {
+                    if ui.button("完成").icon(IconName::Stop).primary().small().clicked() {
                         self.clicked = Some(ScrollBarAction::Finish);
                     }
-                    if ui.button("取消 (Esc)").icon(IconName::Close).danger().clicked() {
+                    if ui.button("").icon(IconName::Close).icon_only().danger().small().tooltip("取消 (Esc)").clicked() {
                         self.clicked = Some(ScrollBarAction::Cancel);
                     }
                 });
@@ -530,12 +590,13 @@ pub struct ToastApp {
     pub title: String,
     pub detail: String,
     pub ok: bool,
+    pub clickable: bool,
 }
 
 impl App for ToastApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let bg = Color::hex(0x1f242e);
-        let border = Color::hex(0x3a4252);
+        let border = if self.clickable { Color::hex(0x4b6a9b) } else { Color::hex(0x3a4252) };
         let accent = if self.ok { Color::hex(0x22c55e) } else { Color::hex(0xef4444) };
         let fg = Color::hex(0xf8fafc);
         let muted = Color::hex(0xa8b3c4);
@@ -561,6 +622,10 @@ impl App for ToastApp {
                         ui.text(&self.title).text_size(14.0).text_color(fg);
                         ui.text(&self.detail).text_size(13.0).text_color(muted);
                     });
+                    if self.clickable {
+                        ui.spacer();
+                        ui.icon(IconName::FolderOpen).size(16).text_color(muted);
+                    }
                 });
             });
     }
@@ -569,6 +634,7 @@ impl App for ToastApp {
 pub struct PreviewBarApp {
     pub img_w: u32,
     pub img_h: u32,
+    pub zoom_pct: u32, // 0 = 适应宽度
     pub format: SaveFormat,
     pub clicked: Option<PreviewBarAction>,
 }
@@ -579,32 +645,77 @@ impl App for PreviewBarApp {
         let border = Color::hex(0x3a4252);
         let muted = Color::hex(0xb0bccf);
         let fmt_label = format!("{} ▾", self.format.label());
+        let zoom_label = if self.zoom_pct == 0 {
+            "适应".to_string()
+        } else {
+            format!("{}%", self.zoom_pct)
+        };
 
         ui.container(Style::column().w_fill().h_fill().bg(bg)).children(|ui| {
             ui.container(Style::row().w_fill().h(1.0).bg(border));
-            ui.container(Style::row().w_fill().h_fill().px(14).gap(6).items_center())
+            ui.container(Style::row().w_fill().h_fill().px(10).gap(4).items_center())
                 .children(|ui| {
-                    ui.text(format!("{} × {} px · 滚轮浏览", self.img_w, self.img_h))
-                        .text_size(13.5)
+                    ui.text(format!("{}×{}", self.img_w, self.img_h))
+                        .text_size(13.0)
                         .text_color(muted);
                     ui.spacer();
-                    if ui.button(fmt_label).clicked() {
+                    if ui.button("").icon(IconName::ZoomOut).icon_only().small().tooltip("缩小 (Ctrl+-)").clicked() {
+                        self.clicked = Some(PreviewBarAction::ZoomOut);
+                    }
+                    if ui.button(zoom_label).small().tooltip("切换适应/100% (0 / 1)").clicked() {
+                        self.clicked = Some(PreviewBarAction::ZoomReset);
+                    }
+                    if ui.button("").icon(IconName::ZoomIn).icon_only().small().tooltip("放大 (Ctrl++)").clicked() {
+                        self.clicked = Some(PreviewBarAction::ZoomIn);
+                    }
+                    ui.container(Style::row().w(1.0).h(16.0).bg(border).mx(2));
+                    if ui.button("QR").small().tooltip("识别二维码 (Q)").clicked() {
+                        self.clicked = Some(PreviewBarAction::ScanQr);
+                    }
+                    if ui.button(fmt_label).small().tooltip("切换保存格式").clicked() {
                         self.clicked = Some(PreviewBarAction::PickFormat);
                     }
-                    if ui.button("取消").icon(IconName::Close).clicked() {
-                        self.clicked = Some(PreviewBarAction::Cancel);
-                    }
-                    if ui.button("保存").icon(IconName::Save).clicked() {
+                    if ui.button("").icon(IconName::Save).icon_only().small().tooltip("保存 (Ctrl+S)").clicked() {
                         self.clicked = Some(PreviewBarAction::Save);
                     }
-                    if ui.button("另存为").icon(IconName::FolderOpen).clicked() {
+                    if ui.button("").icon(IconName::FolderOpen).icon_only().small().tooltip("另存为").clicked() {
                         self.clicked = Some(PreviewBarAction::SaveAs);
                     }
-                    if ui.button("复制").icon(IconName::Copy).primary().clicked() {
+                    if ui.button("复制").icon(IconName::Copy).primary().small().tooltip("复制 (Enter / Ctrl+C)").clicked() {
                         self.clicked = Some(PreviewBarAction::Copy);
+                    }
+                    if ui.button("").icon(IconName::Close).icon_only().danger().small().tooltip("关闭 (Esc)").clicked() {
+                        self.clicked = Some(PreviewBarAction::Cancel);
                     }
                 });
         });
+    }
+}
+
+/// 在鼠标位置弹出延时截图菜单，返回延时秒数（3 或 5）。
+pub fn show_delay_menu(owner: HWND) -> Option<u32> {
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        let _ = AppendMenuW(menu, MF_STRING, 3, pcwstr(&wide("延时 3 秒")));
+        let _ = AppendMenuW(menu, MF_STRING, 5, pcwstr(&wide("延时 5 秒")));
+        let _ = SetForegroundWindow(owner);
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let picked = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+            pt.x,
+            pt.y,
+            None,
+            owner,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        match picked.0 {
+            3 => Some(3),
+            5 => Some(5),
+            _ => None,
+        }
     }
 }
 
@@ -728,7 +839,7 @@ impl UiWindows {
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 pcwstr(&classes[3]),
                 pcwstr(&preview_title),
-                WS_CAPTION | WS_SYSMENU,
+                WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX,
                 0,
                 0,
                 640,
@@ -813,13 +924,15 @@ impl UiWindows {
         }
     }
 
-    /// 渲染框选遮罩（DPI 缩放且 >= 13px 的尺寸角标与顶部提示）。
+    /// 渲染框选遮罩（DPI 缩放且 >= 13px 的尺寸角标、取色条、标注与顶部提示）。
     pub fn render_select(
         &mut self,
         full: Rect,
         frozen: &[u8],
         selection: Option<Rect>,
         snap_rect: Option<Rect>,
+        hover_pt: Option<(i32, i32)>,
+        annotations: &[Annotation],
         scale: f32,
     ) {
         let w = full.w.max(1) as u32;
@@ -835,11 +948,19 @@ impl UiWindows {
             dib.pixels.fill(0);
         }
 
+        // 在暗化遮罩之前绘制选区标注（并裁剪到选区内部）
+        if let Some(sel) = selection {
+            if !annotations.is_empty() {
+                draw_annotations_bgra(&mut dib.pixels, full, Some(sel), annotations, scale);
+            }
+        }
+
         let font_px = ((14.0 * scale).round() as i32).max(13);
         let active = selection.or(snap_rect);
         let is_snap_only = selection.is_none() && snap_rect.is_some();
 
         let mut badge_info: Option<(String, i32, i32)> = None;
+        let mut color_info: Option<(String, i32, i32)> = None;
 
         if let Some(sel) = active.filter(|s| s.w >= 2 && s.h >= 2) {
             let local = Rect::new(sel.x - full.x, sel.y - full.y, sel.w, sel.h);
@@ -906,8 +1027,38 @@ impl UiWindows {
             darken(&mut dib.pixels, w, h, Rect::new(0, 0, w as i32, h as i32), 0.54);
         }
 
+        // 框选前的轻量化取色条（无放大镜）
+        if selection.is_none() {
+            if let Some((hx, hy)) = hover_pt {
+                let lx = (hx - full.x).clamp(0, w as i32 - 1);
+                let ly = (hy - full.y).clamp(0, h as i32 - 1);
+                let idx = ((ly as usize) * (w as usize) + (lx as usize)) * 4;
+                if idx + 2 < frozen.len() {
+                    let b = frozen[idx];
+                    let g = frozen[idx + 1];
+                    let r = frozen[idx + 2];
+                    let label = format!("#{:02X}{:02X}{:02X} · C复制", r, g, b);
+                    let pad_x = (8.0 * scale).round() as i32;
+                    let pad_y = (5.0 * scale).round() as i32;
+                    let sw = (font_px - 1).max(12);
+                    let sw_gap = (6.0 * scale).round() as i32;
+                    let cw = pad_x * 2 + sw + sw_gap + est_text_width(&label, font_px);
+                    let ch = font_px + pad_y * 2;
+                    let off = (18.0 * scale).round() as i32;
+                    let cx = if lx + off + cw <= w as i32 - 4 { lx + off } else { (lx - off - cw).max(4) };
+                    let cy = if ly + off + ch <= h as i32 - 4 { ly + off } else { (ly - off - ch).max(4) };
+                    fill_solid(&mut dib.pixels, w, h, Rect::new(cx, cy, cw, ch), 0x29, 0x20, 0x1a, 255);
+                    stroke_rect(&mut dib.pixels, w, h, Rect::new(cx, cy, cw, ch), 1, [0x50, 0x44, 0x3b, 255]);
+                    let sy = cy + (ch - sw) / 2;
+                    fill_solid(&mut dib.pixels, w, h, Rect::new(cx + pad_x, sy, sw, sw), b, g, r, 255);
+                    stroke_rect(&mut dib.pixels, w, h, Rect::new(cx + pad_x, sy, sw, sw), 1, [0xcc, 0xcc, 0xcc, 255]);
+                    color_info = Some((label, cx + pad_x + sw + sw_gap, cy + pad_y - 1));
+                }
+            }
+        }
+
         let hint_info = if selection.is_none() {
-            let hint = "单击选择窗口 · 拖动框选区域 · Esc / 右键 取消";
+            let hint = "单击选窗口 · 拖动框选 · R上次 · A全屏 · C取色 · Esc取消";
             let pad_x = (16.0 * scale).round() as i32;
             let pad_y = (8.0 * scale).round() as i32;
             let hw = est_text_width(hint, font_px) + pad_x * 2;
@@ -925,6 +1076,9 @@ impl UiWindows {
         if let Some((txt, tx, ty)) = badge_info {
             draw_text_px(dib.hdc, tx, ty, &txt, font_px, rgb(255, 255, 255), true);
         }
+        if let Some((txt, tx, ty)) = color_info {
+            draw_text_px(dib.hdc, tx, ty, &txt, font_px, rgb(245, 247, 250), false);
+        }
         if let Some((hint, hx, hy)) = hint_info {
             draw_text_px(dib.hdc, hx, hy, hint, font_px, rgb(240, 244, 250), false);
         }
@@ -932,27 +1086,70 @@ impl UiWindows {
     }
 }
 
-/// 长截图预览的双缓冲预缩放缓存：打开预览时只做一次 `StretchDIBits(HALFTONE)`，
-/// 滚动与重绘全程 `BitBlt` 裁剪视口，彻底消除卡顿与闪屏。
+/// 长截图预览的双缓冲视图：
+/// - 适应宽度且尺寸适中时预缩放一次到 `scaled` DIB，滚动全程 `BitBlt` 零卡顿；
+/// - 放大（zoom > 1.0）或超长时直接按可视视口 `StretchDIBits`，零巨型 DIB 内存开销。
 pub struct PreviewCache {
-    scaled: Dib,
+    scaled: Option<Dib>,
     frame: Option<Dib>,
-    draw_w: i32,
-    draw_h: i32,
+    pub draw_w: i32,
+    pub draw_h: i32,
+    pub scale_factor: f64,
+    cached_key: (i32, u32), // (client_w, zoom_pct)
+    pub track_x: i32,
+    pub thumb_y: i32,
+    pub thumb_h: i32,
 }
 
 impl PreviewCache {
-    pub fn build(pixels: &[u8], img_w: u32, img_h: u32, client_w: i32) -> Option<Self> {
+    pub fn build(pixels: &[u8], img_w: u32, img_h: u32, client_w: i32, zoom: Option<f32>) -> Option<Self> {
+        let mut s = Self {
+            scaled: None,
+            frame: None,
+            draw_w: 1,
+            draw_h: 1,
+            scale_factor: 1.0,
+            cached_key: (0, u32::MAX),
+            track_x: 0,
+            thumb_y: 0,
+            thumb_h: 0,
+        };
+        s.sync(pixels, img_w, img_h, client_w, zoom);
+        Some(s)
+    }
+
+    pub fn sync(&mut self, pixels: &[u8], img_w: u32, img_h: u32, client_w: i32, zoom: Option<f32>) {
+        let zoom_pct = zoom.map(|z| (z * 100.0).round() as u32).unwrap_or(0);
+        if self.cached_key == (client_w, zoom_pct) {
+            return;
+        }
+        self.cached_key = (client_w, zoom_pct);
         if img_w == 0 || img_h == 0 || pixels.len() < (img_w as usize) * (img_h as usize) * 4 {
-            return None;
+            self.scaled = None;
+            return;
         }
         let sb_w = 10;
         let avail_w = (client_w - sb_w - 8).max(1);
-        let scale = (avail_w as f64 / img_w as f64).min(1.0);
-        let draw_w = ((img_w as f64 * scale).round() as i32).max(1);
-        let draw_h = ((img_h as f64 * scale).round() as i32).max(1);
-        let scaled = Dib::new(draw_w as u32, draw_h as u32)?;
+        let scale = match zoom {
+            Some(z) => (z as f64).clamp(0.2, 4.0),
+            None => (avail_w as f64 / img_w as f64).min(1.0),
+        };
+        self.scale_factor = scale;
+        self.draw_w = ((img_w as f64 * scale).round() as i32).max(1);
+        self.draw_h = ((img_h as f64 * scale).round() as i32).max(1);
 
+        // 仅在适中尺寸时建立整图预缩放缓存（<= 16000px 高且 <= 40M 字节），放大或超长直接走视口裁剪绘制
+        let cache_ok = scale <= 1.0
+            && self.draw_h <= 16000
+            && (self.draw_w as usize).saturating_mul(self.draw_h as usize) <= 10_000_000;
+        if !cache_ok {
+            self.scaled = None;
+            return;
+        }
+        let Some(scaled) = Dib::new(self.draw_w as u32, self.draw_h as u32) else {
+            self.scaled = None;
+            return;
+        };
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -971,8 +1168,8 @@ impl PreviewCache {
                 scaled.hdc,
                 0,
                 0,
-                draw_w,
-                draw_h,
+                self.draw_w,
+                self.draw_h,
                 0,
                 0,
                 img_w as i32,
@@ -983,7 +1180,7 @@ impl PreviewCache {
                 SRCCOPY,
             );
         }
-        Some(Self { scaled, frame: None, draw_w, draw_h })
+        self.scaled = Some(scaled);
     }
 
     pub fn max_scroll(&self, client_h: i32, bar_h: i32) -> i32 {
@@ -991,7 +1188,39 @@ impl PreviewCache {
         (self.draw_h - view_h).max(0)
     }
 
-    pub fn paint(&mut self, dst: HDC, client_w: i32, client_h: i32, bar_h: i32, scroll_y: i32) {
+    pub fn max_scroll_x(&self, client_w: i32) -> i32 {
+        let sb_w = 10;
+        let avail = (client_w - sb_w - 8).max(1);
+        (self.draw_w - avail).max(0)
+    }
+
+    pub fn hit_scrollbar(&self, x: i32, y: i32, view_h: i32) -> bool {
+        self.draw_h > view_h && x >= self.track_x - 3 && y >= 0 && y < view_h
+    }
+
+    pub fn scroll_from_y(&self, y: i32, view_h: i32) -> i32 {
+        let max_s = (self.draw_h - view_h).max(0);
+        if max_s == 0 {
+            return 0;
+        }
+        let travel = (view_h - self.thumb_h).max(1);
+        let ratio = ((y - self.thumb_h / 2) as f64 / travel as f64).clamp(0.0, 1.0);
+        (ratio * max_s as f64).round() as i32
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint(
+        &mut self,
+        dst: HDC,
+        pixels: &[u8],
+        img_w: u32,
+        img_h: u32,
+        client_w: i32,
+        client_h: i32,
+        bar_h: i32,
+        scroll_x: i32,
+        scroll_y: i32,
+    ) {
         let view_h = (client_h - bar_h).max(1);
         let cw = client_w.max(1) as u32;
         let vh = view_h as u32;
@@ -1006,49 +1235,225 @@ impl PreviewCache {
         paint_fill(fdc, Rect::new(0, 0, client_w, view_h), rgb(24, 26, 32));
 
         let sb_w = 10;
-        let dx = ((client_w - sb_w - self.draw_w) / 2).max(4);
-        if self.draw_h <= view_h {
-            let dy = (view_h - self.draw_h) / 2;
+        let avail_w = (client_w - sb_w - 8).max(1);
+        let sx = scroll_x.clamp(0, (self.draw_w - avail_w).max(0));
+        let dx = if self.draw_w <= avail_w {
+            ((client_w - sb_w - self.draw_w) / 2).max(4)
+        } else {
+            4
+        };
+        let draw_part_w = self.draw_w.min(avail_w);
+        let (dy, sy, draw_part_h) = if self.draw_h <= view_h {
+            ((view_h - self.draw_h) / 2, 0, self.draw_h)
+        } else {
+            (0, scroll_y.clamp(0, (self.draw_h - view_h).max(0)), view_h)
+        };
+
+        if let Some(scaled) = self.scaled.as_ref() {
             unsafe {
                 let _ = BitBlt(
                     fdc,
                     dx,
                     dy,
-                    self.draw_w,
-                    self.draw_h,
-                    Some(self.scaled.hdc),
-                    0,
-                    0,
-                    SRCCOPY,
-                );
-            }
-        } else {
-            let sy = scroll_y.clamp(0, (self.draw_h - view_h).max(0));
-            unsafe {
-                let _ = BitBlt(
-                    fdc,
-                    dx,
-                    0,
-                    self.draw_w,
-                    view_h,
-                    Some(self.scaled.hdc),
-                    0,
+                    draw_part_w,
+                    draw_part_h,
+                    Some(scaled.hdc),
+                    sx,
                     sy,
                     SRCCOPY,
                 );
             }
+        } else if img_w > 0 && img_h > 0 && pixels.len() >= (img_w as usize) * (img_h as usize) * 4 {
+            // 仅将可视区域对应的源图像子块缩放到帧缓冲
+            let src_x = ((sx as f64 / self.scale_factor).floor() as i32).clamp(0, img_w as i32 - 1);
+            let src_y = ((sy as f64 / self.scale_factor).floor() as i32).clamp(0, img_h as i32 - 1);
+            let src_w = ((draw_part_w as f64 / self.scale_factor).ceil() as i32).clamp(1, img_w as i32 - src_x);
+            let src_h = ((draw_part_h as f64 / self.scale_factor).ceil() as i32).clamp(1, img_h as i32 - src_y);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: img_w as i32,
+                    biHeight: -(img_h as i32), // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                bmiColors: [RGBQUAD::default(); 1],
+            };
+            unsafe {
+                let _ = SetStretchBltMode(fdc, HALFTONE);
+                StretchDIBits(
+                    fdc,
+                    dx,
+                    dy,
+                    draw_part_w,
+                    draw_part_h,
+                    src_x,
+                    src_y,
+                    src_w,
+                    src_h,
+                    Some(pixels.as_ptr().cast()),
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+            }
+        }
+
+        if self.draw_h > view_h {
             let track_x = client_w - sb_w + 1;
             paint_fill(fdc, Rect::new(track_x, 0, sb_w - 2, view_h), rgb(34, 37, 45));
             let thumb_h = ((view_h as f64 * view_h as f64) / self.draw_h as f64).max(24.0) as i32;
             let max_scroll = (self.draw_h - view_h).max(1);
-            let thumb_y =
-                ((sy as f64 / max_scroll as f64) * (view_h - thumb_h) as f64) as i32;
+            let thumb_y = ((sy as f64 / max_scroll as f64) * (view_h - thumb_h) as f64) as i32;
             paint_fill(fdc, Rect::new(track_x, thumb_y, sb_w - 2, thumb_h), rgb(100, 112, 134));
+            self.track_x = track_x;
+            self.thumb_y = thumb_y;
+            self.thumb_h = thumb_h;
+        } else {
+            self.track_x = client_w;
+            self.thumb_y = 0;
+            self.thumb_h = 0;
         }
 
         // 一次原子 BitBlt 上屏，零闪屏
         unsafe {
             let _ = BitBlt(dst, 0, 0, client_w, view_h, Some(fdc), 0, 0, SRCCOPY);
+        }
+    }
+}
+
+/// 在覆盖 `origin` 的 top-down BGRA 缓冲区上绘制标注（矩形 / 箭头 / 马赛克），可选裁剪到 `clip`。
+pub fn draw_annotations_bgra(
+    pixels: &mut [u8],
+    origin: Rect,
+    clip: Option<Rect>,
+    annotations: &[Annotation],
+    scale: f32,
+) {
+    let w = origin.w.max(0) as usize;
+    let h = origin.h.max(0) as usize;
+    if w == 0 || h == 0 || pixels.len() < w * h * 4 {
+        return;
+    }
+    let bounds = clip.unwrap_or(origin);
+    let min_x = (bounds.x - origin.x).clamp(0, w as i32);
+    let min_y = (bounds.y - origin.y).clamp(0, h as i32);
+    let max_x = (bounds.x + bounds.w - origin.x).clamp(0, w as i32);
+    let max_y = (bounds.y + bounds.h - origin.y).clamp(0, h as i32);
+    if min_x >= max_x || min_y >= max_y {
+        return;
+    }
+    let color = [0x44u8, 0x44u8, 0xefu8, 255u8]; // #ef4444 (BGRA)
+    let thick = (3.0 * scale).round().max(2.0) as i32;
+    let block = (10.0 * scale).round().max(8.0) as i32;
+
+    let set_px = |buf: &mut [u8], x: i32, y: i32, c: [u8; 4]| {
+        if x >= min_x && x < max_x && y >= min_y && y < max_y {
+            let p = (y as usize * w + x as usize) * 4;
+            buf[p..p + 4].copy_from_slice(&c);
+        }
+    };
+    let draw_line = |buf: &mut [u8], x0: i32, y0: i32, x1: i32, y1: i32, t: i32, c: [u8; 4]| {
+        let dx = (x1 - x0) as f32;
+        let dy = (y1 - y0) as f32;
+        let steps = dx.abs().max(dy.abs()).ceil() as i32;
+        let r = t / 2;
+        if steps <= 0 {
+            for oy in -r..=r {
+                for ox in -r..=r {
+                    set_px(buf, x0 + ox, y0 + oy, c);
+                }
+            }
+            return;
+        }
+        for i in 0..=steps {
+            let frac = i as f32 / steps as f32;
+            let cx = (x0 as f32 + dx * frac).round() as i32;
+            let cy = (y0 as f32 + dy * frac).round() as i32;
+            for oy in -r..=r {
+                for ox in -r..=r {
+                    set_px(buf, cx + ox, cy + oy, c);
+                }
+            }
+        }
+    };
+
+    for ann in annotations {
+        let lx0 = ann.x0 - origin.x;
+        let ly0 = ann.y0 - origin.y;
+        let lx1 = ann.x1 - origin.x;
+        let ly1 = ann.y1 - origin.y;
+        match ann.kind {
+            AnnotKind::Rect => {
+                let rx0 = lx0.min(lx1);
+                let ry0 = ly0.min(ly1);
+                let rx1 = lx0.max(lx1);
+                let ry1 = ly0.max(ly1);
+                draw_line(pixels, rx0, ry0, rx1, ry0, thick, color);
+                draw_line(pixels, rx0, ry1, rx1, ry1, thick, color);
+                draw_line(pixels, rx0, ry0, rx0, ry1, thick, color);
+                draw_line(pixels, rx1, ry0, rx1, ry1, thick, color);
+            }
+            AnnotKind::Arrow => {
+                draw_line(pixels, lx0, ly0, lx1, ly1, thick, color);
+                let vx = (lx1 - lx0) as f32;
+                let vy = (ly1 - ly0) as f32;
+                let len = (vx * vx + vy * vy).sqrt();
+                if len >= 4.0 {
+                    let head_len = (14.0 * scale).max(10.0).min(len * 0.6);
+                    let angle = vy.atan2(vx);
+                    let a1 = angle + std::f32::consts::PI * 0.82;
+                    let a2 = angle - std::f32::consts::PI * 0.82;
+                    let p1x = (lx1 as f32 + head_len * a1.cos()).round() as i32;
+                    let p1y = (ly1 as f32 + head_len * a1.sin()).round() as i32;
+                    let p2x = (lx1 as f32 + head_len * a2.cos()).round() as i32;
+                    let p2y = (ly1 as f32 + head_len * a2.sin()).round() as i32;
+                    draw_line(pixels, lx1, ly1, p1x, p1y, thick, color);
+                    draw_line(pixels, lx1, ly1, p2x, p2y, thick, color);
+                }
+            }
+            AnnotKind::Mosaic => {
+                let rx0 = lx0.min(lx1).max(min_x);
+                let ry0 = ly0.min(ly1).max(min_y);
+                let rx1 = lx0.max(lx1).min(max_x);
+                let ry1 = ly0.max(ly1).min(max_y);
+                let mut by = ry0;
+                while by < ry1 {
+                    let by1 = (by + block).min(ry1);
+                    let mut bx = rx0;
+                    while bx < rx1 {
+                        let bx1 = (bx + block).min(rx1);
+                        let mut sb = 0u64;
+                        let mut sg = 0u64;
+                        let mut sr = 0u64;
+                        let mut cnt = 0u64;
+                        for y in by..by1 {
+                            let row = y as usize * w * 4;
+                            for x in bx..bx1 {
+                                let p = row + x as usize * 4;
+                                sb += pixels[p] as u64;
+                                sg += pixels[p + 1] as u64;
+                                sr += pixels[p + 2] as u64;
+                                cnt += 1;
+                            }
+                        }
+                        if cnt > 0 {
+                            let avg = [(sb / cnt) as u8, (sg / cnt) as u8, (sr / cnt) as u8, 255];
+                            for y in by..by1 {
+                                let row = y as usize * w * 4;
+                                for x in bx..bx1 {
+                                    let p = row + x as usize * 4;
+                                    pixels[p..p + 4].copy_from_slice(&avg);
+                                }
+                            }
+                        }
+                        bx += block;
+                    }
+                    by += block;
+                }
+            }
         }
     }
 }
@@ -1080,12 +1485,13 @@ fn darken(pixels: &mut [u8], w: u32, h: u32, r: Rect, factor: f32) {
     if x0 >= x1 || y0 >= y1 {
         return;
     }
+    let k = (factor.clamp(0.0, 1.0) * 256.0).round() as u32;
     for y in y0..y1 {
         let start = ((y * w + x0) as usize) * 4;
         for px in pixels[start..start + ((x1 - x0) as usize) * 4].chunks_exact_mut(4) {
-            px[0] = (px[0] as f32 * factor) as u8;
-            px[1] = (px[1] as f32 * factor) as u8;
-            px[2] = (px[2] as f32 * factor) as u8;
+            px[0] = ((px[0] as u32 * k) >> 8) as u8;
+            px[1] = ((px[1] as u32 * k) >> 8) as u8;
+            px[2] = ((px[2] as u32 * k) >> 8) as u8;
             px[3] = 255;
         }
     }
@@ -1141,4 +1547,41 @@ fn est_text_width(text: &str, px: i32) -> i32 {
     text.chars()
         .map(|c| if c.is_ascii() { (px * 58) / 100 } else { (px * 105) / 100 })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annotations_rect_and_mosaic_modify_expected_pixels() {
+        let origin = Rect::new(0, 0, 40, 40);
+        let mut buf = vec![0u8; 40 * 40 * 4];
+        // 给左上马赛克区域填黑白棋盘格
+        for y in 0..20usize {
+            for x in 0..20usize {
+                let p = (y * 40 + x) * 4;
+                let v = if (x + y) % 2 == 0 { 200u8 } else { 100u8 };
+                buf[p..p + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let anns = [
+            Annotation { kind: AnnotKind::Rect, x0: 25, y0: 25, x1: 35, y1: 35 },
+            Annotation { kind: AnnotKind::Mosaic, x0: 0, y0: 0, x1: 20, y1: 20 },
+        ];
+        draw_annotations_bgra(&mut buf, origin, None, &anns, 1.0);
+        // 矩形边线像素应变为 #ef4444 (BGRA: 0x44, 0x44, 0xef, 0xff)
+        let edge = (25 * 40 + 30) * 4;
+        assert_eq!(&buf[edge..edge + 4], &[0x44, 0x44, 0xef, 0xff]);
+        // 马赛克区域应被平均为中间灰度（约 150）
+        let mp = (4 * 40 + 4) * 4;
+        assert!((buf[mp] as i32 - 150).abs() <= 2);
+    }
+
+    #[test]
+    fn darken_uses_fixed_point_scaling() {
+        let mut buf = vec![200u8, 100, 50, 255];
+        darken(&mut buf, 1, 1, Rect::new(0, 0, 1, 1), 0.5);
+        assert_eq!(buf, vec![100, 50, 25, 255]);
+    }
 }

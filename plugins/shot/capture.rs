@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use windows::Win32::Foundation::{GENERIC_WRITE, GlobalFree, HANDLE, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{
+    GENERIC_WRITE, GlobalFree, HANDLE, HWND, LPARAM, RECT, RPC_E_CHANGED_MODE,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
@@ -186,6 +188,26 @@ pub fn copy_bgra_to_clipboard(pixels: &[u8], w: u32, h: u32) -> bool {
     }
 }
 
+/// 根据目标文件扩展名选择实际编码格式（避免用户在另存为切换扩展名后格式与内容不符）。
+pub fn format_for_path(path: &Path, fallback: SaveFormat) -> SaveFormat {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg") | Some("jpeg") => {
+            if fallback.jpeg_quality().is_some() {
+                fallback
+            } else {
+                SaveFormat::Jpg92
+            }
+        }
+        Some("png") => SaveFormat::Png,
+        _ => fallback,
+    }
+}
+
 /// 通过 WIC 直接把 top-down BGRA 切片编码为 PNG 或 JPG（支持质量控制，零新依赖）。
 pub fn save_image(
     path: &Path,
@@ -203,7 +225,7 @@ pub fn save_image(
     let wpath = wide(&path.to_string_lossy());
     unsafe {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        if hr.is_err() {
+        if hr.is_err() && hr != RPC_E_CHANGED_MODE {
             return Err(format!("CoInitializeEx 失败: {hr:?}"));
         }
         let factory: IWICImagingFactory =
@@ -251,22 +273,30 @@ pub fn save_image(
             frame
                 .SetPixelFormat(&mut fmt)
                 .map_err(|e| format!("WIC SetPixelFormat 失败: {e}"))?;
-            // WIC JPEG 编码器通用支持 24bpp BGR；行步长按 4 字节对齐
+            // WIC JPEG 编码器通用支持 24bpp BGR；按 256 行分块转换写入，避免长图双倍峰值内存
             let src_row = (w as usize) * 4;
             let dst_row = ((w as usize) * 3 + 3) & !3;
-            let mut bgr = vec![0u8; dst_row * (h as usize)];
-            for y in 0..h as usize {
-                let srow = &pixels[y * src_row..(y + 1) * src_row];
-                let drow = &mut bgr[y * dst_row..y * dst_row + (w as usize) * 3];
-                for x in 0..w as usize {
-                    drow[x * 3] = srow[x * 4];
-                    drow[x * 3 + 1] = srow[x * 4 + 1];
-                    drow[x * 3 + 2] = srow[x * 4 + 2];
+            const STRIP_ROWS: usize = 256;
+            let h_us = h as usize;
+            let mut bgr = vec![0u8; dst_row * STRIP_ROWS.min(h_us)];
+            let mut y0 = 0usize;
+            while y0 < h_us {
+                let chunk = STRIP_ROWS.min(h_us - y0);
+                for dy in 0..chunk {
+                    let y = y0 + dy;
+                    let srow = &pixels[y * src_row..(y + 1) * src_row];
+                    let drow = &mut bgr[dy * dst_row..dy * dst_row + (w as usize) * 3];
+                    for x in 0..w as usize {
+                        drow[x * 3] = srow[x * 4];
+                        drow[x * 3 + 1] = srow[x * 4 + 1];
+                        drow[x * 3 + 2] = srow[x * 4 + 2];
+                    }
                 }
+                frame
+                    .WritePixels(chunk as u32, dst_row as u32, &bgr[..chunk * dst_row])
+                    .map_err(|e| format!("WIC 写入像素失败: {e}"))?;
+                y0 += chunk;
             }
-            frame
-                .WritePixels(h, dst_row as u32, &bgr)
-                .map_err(|e| format!("WIC 写入像素失败: {e}"))?;
         } else {
             let mut fmt = GUID_WICPixelFormat32bppBGRA;
             frame
@@ -595,4 +625,17 @@ pub fn decode_qr_bgra(pixels: &[u8], w: u32, h: u32) -> Vec<String> {
         }
     }
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_for_path_matches_extension() {
+        assert_eq!(format_for_path(Path::new("a.jpg"), SaveFormat::Png), SaveFormat::Jpg92);
+        assert_eq!(format_for_path(Path::new("a.JPEG"), SaveFormat::Jpg80), SaveFormat::Jpg80);
+        assert_eq!(format_for_path(Path::new("a.png"), SaveFormat::Jpg85), SaveFormat::Png);
+        assert_eq!(format_for_path(Path::new("a.bin"), SaveFormat::Jpg75), SaveFormat::Jpg75);
+    }
 }
