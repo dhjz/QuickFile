@@ -629,7 +629,7 @@
       <div class="container">
         <div class="section-head">
           <div class="section-label">INTERFACE SHOWCASE</div>
-          <h2 class="display display-lg">三个视角，看清日常怎么用</h2>
+          <h2 class="display display-lg">五个视角，看清日常怎么用</h2>
           <p class="section-desc">点击下方标签切换查看核心界面，点击右侧截图可放大预览。</p>
         </div>
 
@@ -639,6 +639,8 @@
               <button class="tab-btn" role="tab" aria-selected="true" data-tab="view">双视图与暂存区</button>
               <button class="tab-btn" role="tab" aria-selected="false" data-tab="menu">右键菜单与交互</button>
               <button class="tab-btn" role="tab" aria-selected="false" data-tab="settings">个性化与自启</button>
+              <button class="tab-btn" role="tab" aria-selected="false" data-tab="shot">截图与长截图</button>
+              <button class="tab-btn" role="tab" aria-selected="false" data-tab="clipboard">历史剪贴板</button>
             </div>
 
             <div class="tab-panel is-active" data-panel="view">
@@ -671,6 +673,27 @@
                 <li><strong>视觉即时调节</strong>：透明度滑块实时预览，字体大小（10~24px）与窗口边距实时生效。</li>
                 <li><strong>全局呼出</strong>：默认 <code>alt+q</code>（也支持双击 Alt），托盘常驻，关闭按钮默认隐藏到托盘不退出。</li>
                 <li><strong>Windows 开机自启</strong>：在设置面板一键开启或关闭，直接以当前用户注册表为准，取消即清理键值。</li>
+              </ul>
+            </div>
+
+            <div class="tab-panel" data-panel="shot">
+              <h3>标注、滚动长截图与扫码一站完成</h3>
+              <p>插件版内置截图工具（默认 <code>Alt+Shift+S</code>），框选后悬浮工具栏集中常用编辑与导出动作。</p>
+              <ul class="check-list">
+                <li><strong>标注与撤销</strong>：支持矩形、箭头、马赛克打码，<code>Ctrl+Z</code> 随时撤销。</li>
+                <li><strong>自动 / 手动长截图</strong>：自适应滚轮步长、远程桌面容错，支持 <code>Space</code> 暂停与预览窗浏览。</li>
+                <li><strong>延时、扫码与 OCR</strong>：支持 3s/5s 延时截图、<code>QR</code> 二维码识别（<code>Q</code>），配置凭据后自动启用百度 OCR（<code>O</code>）。</li>
+                <li><strong>多格式快捷导出</strong>：下拉切换 PNG / JPG，一键保存、另存为（记忆目录）或双击复制。</li>
+              </ul>
+            </div>
+
+            <div class="tab-panel" data-panel="clipboard">
+              <h3>搜索、置顶、色块识别与快捷转换</h3>
+              <p>通过全局热键 <code>Alt+V</code> 或顶栏按钮呼出独立剪贴板窗口，最多保存 500 条文本记录并压缩存储至 <code>data/clipboard.bin</code>。</p>
+              <ul class="check-list">
+                <li><strong>检索与分页</strong>：实时关键词搜索、置顶管理、单条删除、一键清空与分页浏览，底部显示条数与磁盘占用。</li>
+                <li><strong>内联识别</strong>：自动为 HEX / RGB(A) 色值（含文本内嵌颜色）展示色块预览，自动解析 10/13 位 Unix 时间戳。</li>
+                <li><strong>「⋯」实用工具</strong>：颜色预览、Base64 编码/解码、生成二维码（支持复制与保存 PNG）、字符统计。</li>
               </ul>
             </div>
           </div>
@@ -719,22 +742,22 @@
           <article class="feature-card">
             <span class="feature-badge">状态记忆</span>
             <h3>位置与偏好自动保存</h3>
-            <p>窗口坐标、显示状态、文件夹顺序、排序方式、列表/图标模式及暂存区均自动写入同目录 <code>config.json</code>，重启原样恢复。</p>
+            <p>窗口坐标、显示状态、文件夹顺序、排序方式、列表/图标模式及暂存区均自动写入 <code>data/config.json</code>，重启原样恢复。</p>
           </article>
           <article class="feature-card">
             <span class="feature-badge">历史剪贴板</span>
-            <h3>搜索、置顶与压缩存储</h3>
-            <p>支持全局热键 <code>Alt+V</code> 或顶栏按钮呼出，最多记录 500 条文本剪贴板历史，支持关键词搜索、分页浏览、置顶与一键回贴，Deflate 压缩保存至 <code>data/clipboard.bin</code>。</p>
+            <h3>搜索、置顶与实用转换</h3>
+            <p>支持全局热键 <code>Alt+V</code> 或顶栏按钮呼出，最多记录 500 条文本剪贴板历史，支持搜索、分页、置顶与一键回贴，并内置时间戳转本地时间、颜色预览、Base64 编解码、生成二维码与字符统计，Deflate 压缩保存至 <code>data/clipboard.bin</code>。</p>
           </article>
           <article class="feature-card">
             <span class="feature-badge">截图插件</span>
-            <h3>区域截图与滚动长截图</h3>
-            <p>可选内置（<code>--features plugins</code>），<code>Alt+Shift+S</code> 呼出：双屏随鼠标切换、窗口吸附、8 向微调、双击复制；支持自动/手动双模式滚动（适配远程桌面）、多格式（PNG / JPG）保存与另存为记忆目录。</p>
+            <h3>标注、长截图、扫码与 OCR</h3>
+            <p>可选内置（<code>--features plugins</code>），<code>Alt+Shift+S</code> 呼出：双屏切换、窗口吸附、取色放大镜（<code>C</code> 复制色值）、矩形/箭头/马赛克标注、延时截图（3s/5s）、二维码识别（<code>Q</code>）、可选百度 OCR（<code>O</code>），以及自动/手动滚动长截图与多格式保存。</p>
           </article>
           <article class="feature-card">
-            <span class="feature-badge">悬浮球与插件</span>
-            <h3>右键快捷菜单与扩展</h3>
-            <p>桌面悬浮球右键直达快捷项、固定悬浮球、天气卡片、邮箱验证码与截图（含快捷键提示）；纯净版零额外依赖，插件版按需加载、用完即释放内存。</p>
+            <span class="feature-badge">悬浮球工具箱</span>
+            <h3>拖放工具、息屏与插件入口</h3>
+            <p>拖文件/目录到悬浮球可查占用进程、程序端口、MD5/SHA-256、识别图片二维码或开启局域网 HTTP 静态服务（含扫码二维码）；右键直达快捷项、固定悬浮球、HTTP 服务管理、一键息屏/锁屏及已启用插件。</p>
           </article>
         </div>
       </div>
@@ -756,8 +779,8 @@
           </div>
           <div class="dark-card">
             <h3>便携配置，数据全在本地</h3>
-            <p>静态默认参数保存在 <code>config.toml</code>，运行时状态保存在 <code>config.json</code>，均位于程序同目录，复制文件夹即可完整迁移。</p>
-            <span class="dark-code">exe 同目录 config.toml / config.json</span>
+            <p>静态默认参数保存在 <code>config.toml</code>，运行时状态保存在 <code>data/config.json</code>，均位于程序同目录，复制文件夹即可完整迁移。</p>
+            <span class="dark-code">exe 同目录 config.toml / data/config.json</span>
           </div>
           <div class="dark-card">
             <h3>干净的 Windows 开机自启</h3>
@@ -784,7 +807,7 @@
               <div class="kv-row"><span>呼出历史剪贴板</span><span class="kbd">Alt + V（可配）</span></div>
               <div class="kv-row"><span>区域 / 滚动长截图（插件版）</span><span class="kbd">Alt + Shift + S</span></div>
               <div class="kv-row"><span>邮箱验证码浮窗（插件版）</span><span class="kbd">Alt + R</span></div>
-              <div class="kv-row"><span>复制选中文件 / 路径文本</span><span class="kbd">Ctrl+C / Ctrl+Shift+C</span></div>
+              <div class="kv-row"><span>复制 / 剪切文件 / 复制路径</span><span class="kbd">Ctrl+C / X / Shift+C</span></div>
               <div class="kv-row"><span>重命名 / 删回收站 / 刷新</span><span class="kbd">F2 / Delete / F5</span></div>
             </div>
           </div>
@@ -818,7 +841,7 @@ command = "code %1"</pre>
           <a class="btn btn-outline" href="https://github.com/dhjz/QuickFile" target="_blank" rel="noopener noreferrer">访问 GitHub 仓库</a>
         </div>
         <div style="max-width: 560px; margin: 28px auto 0; text-align: left;">
-          <pre class="code-block">.\build.bat          # Windows 本机构建 Release
+          <pre class="code-block">.\build_qf.bat       # Windows 本机构建（0=调试 1=纯净 2=插件 9=双版打包）
 cargo test           # 运行全部单元测试</pre>
         </div>
       </div>
@@ -866,6 +889,14 @@ cargo test           # 运行全部单元测试</pre>
         settings: {
           src: "imgs/app3.png",
           caption: "设置面板：透明度、层级、热键与开机自启（点击图片放大）"
+        },
+        shot: {
+          src: "imgs/app4.jpg",
+          caption: "截图与滚动长截图工具栏：标注、自动/手动滚动、延时、扫码与多格式导出（点击图片放大）"
+        },
+        clipboard: {
+          src: "imgs/app5.png",
+          caption: "历史剪贴板：搜索、置顶、色块识别、Base64、二维码与分页浏览（点击图片放大）"
         }
       };
 
