@@ -771,7 +771,7 @@ fn align8(x: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::arke_index::ArkeIndexSet;
+    use super::super::arke_index::ArkeIndexSet;
 
     #[test]
     fn test_build_and_mmap_roundtrip_with_skip_build_dirs() {
@@ -799,10 +799,10 @@ mod tests {
         // 分类筛选：Code 应命中 .rs/.toml，排除目录
         let code_hits = set.search_filtered(
             "ui",
-            super::arke_index::FileCategory::Code,
-            super::arke_index::FileSizeFilter::Any,
-            super::arke_index::FileTimeFilter::Any,
-            super::config::FileSortMode::MtimeDesc,
+            super::super::arke_index::FileCategory::Code,
+            super::super::arke_index::FileSizeFilter::Any,
+            super::super::arke_index::FileTimeFilter::Any,
+            super::super::config::FileSortMode::MtimeDesc,
             20,
         );
         assert!(code_hits.iter().any(|h| h.name == "ui.rs"));
@@ -811,10 +811,10 @@ mod tests {
         // 排序：SizeDesc 时文件按大小降序，且文件夹统一置后
         let size_desc = set.search_filtered(
             "s",
-            super::arke_index::FileCategory::All,
-            super::arke_index::FileSizeFilter::Any,
-            super::arke_index::FileTimeFilter::Any,
-            super::config::FileSortMode::SizeDesc,
+            super::super::arke_index::FileCategory::All,
+            super::super::arke_index::FileSizeFilter::Any,
+            super::super::arke_index::FileTimeFilter::Any,
+            super::super::config::FileSortMode::SizeDesc,
             30,
         );
         let mut seen_dir = false;
