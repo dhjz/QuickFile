@@ -87,6 +87,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run
 | 2026-12-25 | `config-plugins.toml` | 新增 | `[shot]`：`save_format`、`save_as_dir` | 默认保存格式（`png` / `jpg_92` / `jpg_85` / `jpg_80` / `jpg_75`，默认 `"png"`）；`save_as_dir` 记住上次「另存为」目录（留空回退 `save_dir`） |
 | 2026-12-25 | `config-plugins.toml` | 修改 | `[shot]`：`hotkey` | 默认截图热键从 `"alt+shift+a"` 调整为 `"alt+shift+s"` |
 | 2026-12-25 | `config-plugins.toml` | 新增 | `[shot]`：`manual_low_match_limit` | 手动滚动连续未对齐容错次数（超过后自动接续新位置），范围 `1-20`，默认 `6` |
+| 2026-12-27 | `config-plugins.toml` | 新增 | `[shot]`：`ocr_api_key_bd`、`ocr_secret_key_bd` | 百度 OCR 凭据，两项均填写才启用截图/长图 OCR 按钮与快捷键 `O`；默认空字符串（不启用） |
 
 ## 自己编译
 
@@ -208,6 +209,8 @@ save_format = "png"            # 默认保存格式：png / jpg_92 / jpg_85 / jp
 auto_scroll_step = 5           # 自动滚动最大滚轮格数（实际按选区高度自适应）
 max_height = 40000             # 滚动长图最大高度（像素，2000-50000）
 manual_low_match_limit = 6     # 手动滚动连续未对齐容错次数（超过后自动接续）
+ocr_api_key_bd = ""            # 百度 OCR API Key（留空则不启用 OCR）
+ocr_secret_key_bd = ""         # 百度 OCR Secret Key（留空则不启用 OCR）
 ```
 
 - **运行数据**：`app.log`、`config.json`、`weather-cache.json` 等运行期生成文件统一存放在 exe 同目录的 `data/` 子目录下，保持主目录整洁。

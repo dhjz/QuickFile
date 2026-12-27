@@ -196,6 +196,7 @@ pub(crate) enum TrayClick {
     Refresh,
     OpenProgramDir,
     TurnOffScreen,
+    TurnOffScreenAndLock,
     CheckUpdate,
     Plugin(usize),
     HttpServer(u16),
@@ -427,6 +428,8 @@ pub struct FilesApp {
     clip_preview: Option<ClipPreview>,
     clip_notice: Option<(String, Instant)>,
     pending_toggle_clipboard: bool,
+    #[cfg(all(windows, feature = "plugin-shot"))]
+    ocr_ui: crate::plugins::ocr::OcrUiState,
     ball_tool_open: bool,
     ball_tool_opened_at: Instant,
     ball_tool_was_focused: bool,
@@ -560,6 +563,8 @@ impl FilesApp {
             clip_preview: None,
             clip_notice: None,
             pending_toggle_clipboard: false,
+            #[cfg(all(windows, feature = "plugin-shot"))]
+            ocr_ui: crate::plugins::ocr::OcrUiState::default(),
             ball_tool_open: false,
             ball_tool_opened_at: Instant::now(),
             ball_tool_was_focused: false,
@@ -3113,7 +3118,7 @@ impl FilesApp {
         let raw_h = if from_ball {
             let http_count = crate::http_server::list().len();
             let http_h = if http_count > 0 { 9.0 + (http_count + 1) as f32 * 28.0 } else { 0.0 };
-            let extra_rows = 3 + self.plugins.len(); // 固定悬浮球 + 已启用插件 + 一键息屏 + 退出
+            let extra_rows = 4 + self.plugins.len(); // 固定悬浮球 + 已启用插件 + 一键息屏 + 息屏并锁屏 + 退出
             list_h + 13.0 + (extra_rows as f32 * 28.0) + http_h + 12.0
         } else {
             list_h + 12.0
@@ -3198,7 +3203,7 @@ impl FilesApp {
         let mut toggle_plugin: Option<usize> = None;
         let mut open_http_port: Option<u16> = None;
         let mut stop_all_http = false;
-        let mut turn_off_screen = false;
+        let mut turn_off_screen: Option<bool> = None;
         let mut quit_clicked = false;
         let divider_col = if dark { Color::hex(0x2f3542) } else { Color::hex(0xe5e7eb) };
         let plugin_labels: Vec<String> = self.plugins.iter().map(|p| p.label.clone()).collect();
@@ -3394,7 +3399,30 @@ impl FilesApp {
                     next_hover = Some(off_id);
                 }
                 if off_resp.clicked() {
-                    turn_off_screen = true;
+                    turn_off_screen = Some(false);
+                }
+
+                let off_lock_id = base_idx + 951;
+                let off_lock_hovered = self.quick_win_hover == Some(off_lock_id);
+                let (_, off_lock_resp) = ui.container(
+                    cpui::Style::row()
+                        .w_fill()
+                        .px(6)
+                        .py(5)
+                        .gap(6)
+                        .items_center()
+                        .rounded(4)
+                        .when(off_lock_hovered, |s| s.bg(hover_bg)),
+                )
+                .children_with_response(|ui| {
+                    ui.icon(IconName::Lock).size(14).text_color(file_col);
+                    ui.text("息屏并锁屏").text_size(12.5);
+                });
+                if off_lock_resp.hovered() {
+                    next_hover = Some(off_lock_id);
+                }
+                if off_lock_resp.clicked() {
+                    turn_off_screen = Some(true);
                 }
 
                 let quit_id = base_idx + 1 + plugin_labels.len();
@@ -3423,9 +3451,9 @@ impl FilesApp {
         });
         self.quick_win_hover = next_hover;
 
-        if turn_off_screen {
+        if let Some(lock) = turn_off_screen {
             #[cfg(windows)]
-            win::turn_off_screen();
+            win::turn_off_screen(lock);
             ui.hide_window();
             self.quick_win_open = false;
             return;
@@ -4587,6 +4615,11 @@ impl App for FilesApp {
             self.ball_tool_window_ui(ui);
             return;
         }
+        #[cfg(all(windows, feature = "plugin-shot"))]
+        if ui.window() == crate::plugins::ocr::ocr_window() {
+            self.ocr_ui.render(ui);
+            return;
+        }
         // 位置与尺寸记忆：每帧记，关闭时 persist() 落盘。最小化时尺寸可能为 0，忽略。
         if let Some(pos) = ui.window_position() {
             self.settings.window_pos = Some(pos);
@@ -4883,7 +4916,11 @@ impl App for FilesApp {
                         }
                         TrayClick::TurnOffScreen => {
                             #[cfg(windows)]
-                            win::turn_off_screen();
+                            win::turn_off_screen(false);
+                        }
+                        TrayClick::TurnOffScreenAndLock => {
+                            #[cfg(windows)]
+                            win::turn_off_screen(true);
                         }
                         TrayClick::CheckUpdate => {
                             if !app.is_window_visible(main_window()) {
@@ -5049,6 +5086,35 @@ impl App for FilesApp {
                 self.ball_hash_rx = None;
             }
         }
+        #[cfg(all(windows, feature = "plugin-shot"))]
+        for ev in crate::plugins::ocr::take_events() {
+            match ev {
+                crate::plugins::ocr::OcrEvent::Started { req_id } => {
+                    self.ocr_ui.begin(req_id);
+                    let target = crate::plugins::ocr::ocr_window();
+                    if app.windows().contains(&target) {
+                        app.show_window(target);
+                        app.focus_window(target);
+                    } else {
+                        let dark = self.is_dark();
+                        let options = Options::new(crate::plugins::ocr::OCR_WINDOW_TITLE)
+                            .size(760, 560)
+                            .min_size(520, 360)
+                            .resizable(true)
+                            .appearance(if dark { Appearance::Dark } else { Appearance::Light })
+                            .icon(icon())
+                            .app_id("QuickFile")
+                            .theme(base_theme(self.cfg.font_size_px(), dark))
+                            .text_scale(TextScale::Fixed(1.0));
+                        app.open_window(target, options);
+                        app.focus_window(target);
+                    }
+                }
+                crate::plugins::ocr::OcrEvent::Done { req_id, result } => {
+                    self.ocr_ui.finish(req_id, result);
+                }
+            }
+        }
         #[cfg(windows)]
         if self.ball_tool_open {
             if !app.windows().contains(&ball_tool_window()) {
@@ -5121,6 +5187,11 @@ impl App for FilesApp {
         }
         if window == ball_tool_window() {
             self.ball_tool_open = false;
+            return true;
+        }
+        #[cfg(all(windows, feature = "plugin-shot"))]
+        if window == crate::plugins::ocr::ocr_window() {
+            self.ocr_ui.open = false;
             return true;
         }
         self.settings.window_visible = false;

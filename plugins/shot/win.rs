@@ -27,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::capture;
 use super::config::{self, SaveFormat, ShotConfig};
+use super::ocr;
 use super::stitch::{self, StitchResult, Stitcher};
 use super::ui::{
     self, AnnotKind, AnnotTool, Annotation, CpuiPanel, Handle, PREVIEW_BAR_LOG_H, PreviewBarAction,
@@ -937,11 +938,12 @@ impl ShotApp {
             _ => (None, AnnotTool::None, false),
         };
         if let Some(sel) = toolbar_sel {
-            let r = ui::toolbar_rect_screen(sel, full, scale);
+            let ocr_enabled = self.cfg.ocr_enabled();
+            let r = ui::toolbar_rect_screen(sel, full, scale, ocr_enabled);
             if let Some(panel) = Self::ensure_panel(
                 &mut self.toolbar_panel,
                 self.ui.toolbar,
-                ui::TOOLBAR_LOG_W,
+                ui::toolbar_log_w(ocr_enabled),
                 ui::TOOLBAR_LOG_H,
                 scale,
                 true,
@@ -950,6 +952,7 @@ impl ShotApp {
                     active_tool,
                     can_undo,
                     format: self.cfg.save_format,
+                    ocr_enabled,
                     clicked: None,
                 };
                 panel.present_force(&mut app);
@@ -985,8 +988,9 @@ impl ShotApp {
             Mode::Select { tool, annotations, .. } => (*tool, !annotations.is_empty()),
             _ => return,
         };
+        let ocr_enabled = self.cfg.ocr_enabled();
         if let Some(panel) = self.toolbar_panel.as_mut() {
-            let mut app = ToolbarApp { active_tool, can_undo, format: fmt, clicked: None };
+            let mut app = ToolbarApp { active_tool, can_undo, format: fmt, ocr_enabled, clicked: None };
             match msg {
                 WM_MOUSEMOVE => panel.pointer_move(x, y, &mut app),
                 WM_LBUTTONDOWN => panel.pointer_down(x, y, &mut app),
@@ -1044,11 +1048,12 @@ impl ShotApp {
                         unsafe {
                             let _ = SetForegroundWindow(self.ui.overlay);
                         }
-                        let r = ui::toolbar_rect_screen(sel, self.full, self.scale);
+                        let r = ui::toolbar_rect_screen(sel, self.full, self.scale, self.cfg.ocr_enabled());
                         UiWindows::show_at(self.ui.toolbar, r);
                     }
                 }
                 ToolbarAction::ScanQr => self.scan_qr_and_close(sel),
+                ToolbarAction::Ocr => self.ocr_and_close(sel),
                 ToolbarAction::PickFormat => {
                     if let Some(picked) = ui::show_format_menu(self.ui.toolbar, self.cfg.save_format) {
                         self.set_save_format(picked);
@@ -1073,6 +1078,7 @@ impl ShotApp {
         const VK_C: u32 = b'C' as u32;
         const VK_Z: u32 = b'Z' as u32;
         const VK_Q: u32 = b'Q' as u32;
+        const VK_O: u32 = b'O' as u32;
         const VK_A: u32 = b'A' as u32;
         const VK_R: u32 = b'R' as u32;
         const VK_0: u32 = b'0' as u32;
@@ -1123,6 +1129,10 @@ impl ShotApp {
                 } else if !ctrl && vk == VK_Q {
                     if let Some(r) = sel {
                         self.scan_qr_and_close(r);
+                    }
+                } else if !ctrl && vk == VK_O && self.cfg.ocr_enabled() {
+                    if let Some(r) = sel {
+                        self.ocr_and_close(r);
                     }
                 } else if !ctrl && vk == VK_S {
                     if let Some(r) = sel {
@@ -1217,6 +1227,8 @@ impl ShotApp {
                     self.scroll_preview_xy(0, 80);
                 } else if vk == VK_Q && !ctrl {
                     self.preview_scan_qr();
+                } else if vk == VK_O && !ctrl && self.cfg.ocr_enabled() {
+                    self.preview_ocr();
                 } else if vk == VK_0 {
                     self.set_preview_zoom(None);
                 } else if vk == VK_1 && !ctrl {
@@ -1303,6 +1315,24 @@ impl ShotApp {
         } else {
             self.show_toast("复制失败", "剪贴板写入失败", false);
         }
+    }
+
+    fn ocr_and_close(&mut self, sel: Rect) {
+        if !self.cfg.ocr_enabled() {
+            return;
+        }
+        let pixels = match &self.mode {
+            Mode::Select { frozen, .. } => capture::crop_bgra(frozen, self.full, sel),
+            _ => None,
+        };
+        let Some(pixels) = pixels else {
+            self.cancel_all();
+            return;
+        };
+        let ak = self.cfg.ocr_api_key_bd.trim().to_string();
+        let sk = self.cfg.ocr_secret_key_bd.trim().to_string();
+        self.cancel_all();
+        ocr::start(ak, sk, pixels, sel.w as u32, sel.h as u32);
     }
 
     fn copy_selection_and_close(&mut self, sel: Rect) {
@@ -1964,6 +1994,7 @@ impl ShotApp {
                 img_h: h,
                 zoom_pct: zoom.map(|z| (z * 100.0).round() as u32).unwrap_or(0),
                 format: self.cfg.save_format,
+                ocr_enabled: self.cfg.ocr_enabled(),
                 clicked: None,
             };
             if force {
@@ -2031,6 +2062,20 @@ impl ShotApp {
         }
     }
 
+    fn preview_ocr(&mut self) {
+        if !self.cfg.ocr_enabled() {
+            return;
+        }
+        let (pixels, w, h) = match &self.mode {
+            Mode::Preview { pixels, w, h, .. } => (pixels.clone(), *w, *h),
+            _ => return,
+        };
+        let ak = self.cfg.ocr_api_key_bd.trim().to_string();
+        let sk = self.cfg.ocr_secret_key_bd.trim().to_string();
+        self.cancel_all();
+        ocr::start(ak, sk, pixels, w, h);
+    }
+
     fn on_preview_bar_mouse(&mut self, msg: u32, x: i32, y: i32) {
         let mut action = None;
         let (w, h, zoom) = match &self.mode {
@@ -2040,7 +2085,14 @@ impl ShotApp {
         let fmt = self.cfg.save_format;
         let zoom_pct = zoom.map(|z| (z * 100.0).round() as u32).unwrap_or(0);
         if let Some(panel) = self.preview_bar_panel.as_mut() {
-            let mut app = PreviewBarApp { img_w: w, img_h: h, zoom_pct, format: fmt, clicked: None };
+            let mut app = PreviewBarApp {
+                img_w: w,
+                img_h: h,
+                zoom_pct,
+                format: fmt,
+                ocr_enabled: self.cfg.ocr_enabled(),
+                clicked: None,
+            };
             match msg {
                 WM_MOUSEMOVE => panel.pointer_move(x, y, &mut app),
                 WM_LBUTTONDOWN => panel.pointer_down(x, y, &mut app),
@@ -2061,6 +2113,7 @@ impl ShotApp {
                     }
                 }
                 PreviewBarAction::ScanQr => self.preview_scan_qr(),
+                PreviewBarAction::Ocr => self.preview_ocr(),
                 PreviewBarAction::PickFormat => {
                     if let Some(picked) = ui::show_format_menu(self.ui.preview, self.cfg.save_format) {
                         self.set_save_format(picked);

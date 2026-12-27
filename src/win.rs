@@ -130,7 +130,7 @@ pub fn set_drag_files(paths: Vec<String>) {
 pub fn set_drag_zones(zones: Vec<(f32, f32, f32, f32)>) {
     if let Ok(mut guard) = DRAG_ZONES.lock() { *guard = zones; }
 }
-fn wake_app() { if let Some(w) = WAKE.get() { w(); } }
+pub fn wake_app() { if let Some(w) = WAKE.get() { w(); } }
 
 const WM_TRAY: u32 = WM_USER + 1;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
@@ -314,6 +314,9 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let mut off_text: Vec<u16> = "一键息屏".encode_utf16().collect();
     off_text.push(0);
     unsafe { AppendMenuW(menu, MF_STRING, 10, off_text.as_ptr()); }
+    let mut off_lock_text: Vec<u16> = "息屏并锁屏".encode_utf16().collect();
+    off_lock_text.push(0);
+    unsafe { AppendMenuW(menu, MF_STRING, 11, off_lock_text.as_ptr()); }
     let mut quit_text: Vec<u16> = "退出".encode_utf16().collect();
     quit_text.push(0);
     unsafe { AppendMenuW(menu, MF_STRING, 4, quit_text.as_ptr()); }
@@ -337,6 +340,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         8 => Some(TrayClick::ToggleBallPinned),
         9 => Some(TrayClick::OpenProgramDir),
         10 => Some(TrayClick::TurnOffScreen),
+        11 => Some(TrayClick::TurnOffScreenAndLock),
         n if (100..200).contains(&n) => Some(TrayClick::Plugin((n - 100) as usize)),
         250 => Some(TrayClick::StopAllHttpServers),
         n if (200..250).contains(&n) => http_servers.get((n - 200) as usize).map(|s| TrayClick::HttpServer(s.port)),
@@ -760,10 +764,19 @@ pub fn open_program_dir() -> bool {
     shell_open(&dir.to_string_lossy())
 }
 
-/// 延迟 1 秒后关闭显示器（不锁屏），避免松开鼠标时瞬间唤醒。
-pub fn turn_off_screen() {
-    std::thread::spawn(|| {
+/// 延迟 1 秒后关闭显示器；`lock` 为 true 时先锁屏再息屏。
+pub fn turn_off_screen(lock: bool) {
+    std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(1));
+        if lock {
+            unsafe extern "system" {
+                fn LockWorkStation() -> i32;
+            }
+            unsafe {
+                LockWorkStation();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
         const HWND_BROADCAST: HWND = 0xffff as HWND;
         const WM_SYSCOMMAND: u32 = 0x0112;
         const SC_MONITORPOWER: usize = 0xf170;

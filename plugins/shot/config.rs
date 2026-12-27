@@ -75,6 +75,8 @@ pub struct ShotConfig {
     pub auto_scroll_step: u32,
     pub max_height: u32,
     pub manual_low_match_limit: u32,
+    pub ocr_api_key_bd: String,
+    pub ocr_secret_key_bd: String,
 }
 
 impl Default for ShotConfig {
@@ -88,6 +90,8 @@ impl Default for ShotConfig {
             auto_scroll_step: 5,
             max_height: 24000,
             manual_low_match_limit: 6,
+            ocr_api_key_bd: String::new(),
+            ocr_secret_key_bd: String::new(),
         }
     }
 }
@@ -127,6 +131,10 @@ impl ShotConfig {
             }
         }
         self.save_dir_resolved()
+    }
+
+    pub fn ocr_enabled(&self) -> bool {
+        !self.ocr_api_key_bd.trim().is_empty() && !self.ocr_secret_key_bd.trim().is_empty()
     }
 }
 
@@ -281,6 +289,8 @@ pub fn parse(text: &str) -> ShotConfig {
                     cfg.manual_low_match_limit = n.clamp(1, 20);
                 }
             }
+            "ocr_api_key_bd" => cfg.ocr_api_key_bd = unquote(value),
+            "ocr_secret_key_bd" => cfg.ocr_secret_key_bd = unquote(value),
             _ => {}
         }
     }

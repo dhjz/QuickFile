@@ -12,6 +12,9 @@ mod mail;
 #[path = "../plugins/shot/mod.rs"]
 mod shot;
 
+#[cfg(all(windows, feature = "plugin-shot"))]
+pub use shot::ocr;
+
 pub struct PluginEntry {
     pub label: String,
     pub toggle: Box<dyn Fn() + Send + Sync>,

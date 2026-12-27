@@ -64,3 +64,6 @@ auto_scroll_step = 5
 max_height = 40000
 # 手动滚动连续未对齐多少次后自动接续新位置（1-20，默认 6）
 manual_low_match_limit = 6
+# 百度 OCR 凭据（两项均填写才启用截图/长图 OCR 按钮与快捷键 O；留空则不启用）
+ocr_api_key_bd = ""
+ocr_secret_key_bd = ""

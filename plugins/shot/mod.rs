@@ -2,6 +2,7 @@
 
 mod capture;
 mod config;
+pub mod ocr;
 mod stitch;
 mod ui;
 mod win;

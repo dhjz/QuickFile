@@ -145,6 +145,7 @@ pub enum ToolbarAction {
     ManualScroll,
     DelayShot,
     ScanQr,
+    Ocr,
     PickFormat,
     Save,
     SaveAs,
@@ -165,6 +166,7 @@ pub enum PreviewBarAction {
     ZoomReset,
     ZoomIn,
     ScanQr,
+    Ocr,
     PickFormat,
     Copy,
     Save,
@@ -174,6 +176,7 @@ pub enum PreviewBarAction {
 
 // 逻辑尺寸（实际物理尺寸会乘以显示器 DPI scale）
 pub const TOOLBAR_LOG_W: f32 = 620.0;
+pub const TOOLBAR_OCR_LOG_W: f32 = 674.0;
 pub const TOOLBAR_LOG_H: f32 = 44.0;
 pub const SCROLL_BAR_LOG_W: f32 = 520.0;
 pub const SCROLL_BAR_LOG_H: f32 = 54.0;
@@ -181,9 +184,13 @@ pub const TOAST_LOG_W: f32 = 420.0;
 pub const TOAST_LOG_H: f32 = 68.0;
 pub const PREVIEW_BAR_LOG_H: f32 = 48.0;
 
+pub fn toolbar_log_w(ocr_enabled: bool) -> f32 {
+    if ocr_enabled { TOOLBAR_OCR_LOG_W } else { TOOLBAR_LOG_W }
+}
+
 /// 计算浮动工具条在屏幕物理坐标系中的位置。
-pub fn toolbar_rect_screen(sel: Rect, full: Rect, scale: f32) -> Rect {
-    let w = (TOOLBAR_LOG_W * scale) as i32;
+pub fn toolbar_rect_screen(sel: Rect, full: Rect, scale: f32, ocr_enabled: bool) -> Rect {
+    let w = (toolbar_log_w(ocr_enabled) * scale) as i32;
     let h = (TOOLBAR_LOG_H * scale) as i32;
     let pad = (8.0 * scale) as i32;
     let x = (sel.x + sel.w - w).clamp(full.x + pad, (full.x + full.w - w - pad).max(full.x + pad));
@@ -449,6 +456,7 @@ pub struct ToolbarApp {
     pub active_tool: AnnotTool,
     pub can_undo: bool,
     pub format: SaveFormat,
+    pub ocr_enabled: bool,
     pub clicked: Option<ToolbarAction>,
 }
 
@@ -501,6 +509,9 @@ impl App for ToolbarApp {
                     }
                     if ui.button("QR").small().tooltip("识别二维码 (Q)").clicked() {
                         self.clicked = Some(ToolbarAction::ScanQr);
+                    }
+                    if self.ocr_enabled && ui.button("OCR").small().tooltip("文字识别 (O)").clicked() {
+                        self.clicked = Some(ToolbarAction::Ocr);
                     }
                     ui.container(Style::row().w(1.0).h(18.0).bg(border).mx(2));
                     if ui.button(fmt_label).small().tooltip("切换保存格式").clicked() {
@@ -636,6 +647,7 @@ pub struct PreviewBarApp {
     pub img_h: u32,
     pub zoom_pct: u32, // 0 = 适应宽度
     pub format: SaveFormat,
+    pub ocr_enabled: bool,
     pub clicked: Option<PreviewBarAction>,
 }
 
@@ -671,6 +683,9 @@ impl App for PreviewBarApp {
                     ui.container(Style::row().w(1.0).h(16.0).bg(border).mx(2));
                     if ui.button("QR").small().tooltip("识别二维码 (Q)").clicked() {
                         self.clicked = Some(PreviewBarAction::ScanQr);
+                    }
+                    if self.ocr_enabled && ui.button("OCR").small().tooltip("文字识别 (O)").clicked() {
+                        self.clicked = Some(PreviewBarAction::Ocr);
                     }
                     if ui.button(fmt_label).small().tooltip("切换保存格式").clicked() {
                         self.clicked = Some(PreviewBarAction::PickFormat);
