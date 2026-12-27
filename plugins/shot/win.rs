@@ -2035,28 +2035,33 @@ impl ShotApp {
         });
         self.register_scroll_hotkeys();
 
-        let scale = self.scale;
-        let bar_w = (SCROLL_BAR_LOG_W * scale) as i32;
-        let bar_h = (SCROLL_BAR_LOG_H * scale) as i32;
-        let sx = (region.x + (region.w - bar_w) / 2)
-            .clamp(self.full.x + 8, (self.full.x + self.full.w - bar_w - 8).max(self.full.x + 8));
-        let sy = if region.y + region.h + 10 + bar_h <= self.full.y + self.full.h {
-            region.y + region.h + 10
-        } else if region.y >= self.full.y + bar_h + 10 {
-            region.y - bar_h - 10
+        if opts.hide_bar {
+            self.scroll_panel = None;
+            UiWindows::hide(self.ui.scroll_bar);
         } else {
-            self.full.y + self.full.h - bar_h - 16
-        };
-        let _ = Self::ensure_panel(
-            &mut self.scroll_panel,
-            self.ui.scroll_bar,
-            SCROLL_BAR_LOG_W,
-            SCROLL_BAR_LOG_H,
-            scale,
-            true,
-        );
-        self.render_record_bar(true);
-        UiWindows::show_at(self.ui.scroll_bar, Rect::new(sx, sy, bar_w, bar_h));
+            let scale = self.scale;
+            let bar_w = (SCROLL_BAR_LOG_W * scale) as i32;
+            let bar_h = (SCROLL_BAR_LOG_H * scale) as i32;
+            let sx = (region.x + (region.w - bar_w) / 2)
+                .clamp(self.full.x + 8, (self.full.x + self.full.w - bar_w - 8).max(self.full.x + 8));
+            let sy = if region.y + region.h + 10 + bar_h <= self.full.y + self.full.h {
+                region.y + region.h + 10
+            } else if region.y >= self.full.y + bar_h + 10 {
+                region.y - bar_h - 10
+            } else {
+                self.full.y + self.full.h - bar_h - 16
+            };
+            let _ = Self::ensure_panel(
+                &mut self.scroll_panel,
+                self.ui.scroll_bar,
+                SCROLL_BAR_LOG_W,
+                SCROLL_BAR_LOG_H,
+                scale,
+                true,
+            );
+            self.render_record_bar(true);
+            UiWindows::show_at(self.ui.scroll_bar, Rect::new(sx, sy, bar_w, bar_h));
+        }
         unsafe {
             SetTimer(Some(self.host), TIMER_RECORD, RECORD_TICK_MS, None);
         }

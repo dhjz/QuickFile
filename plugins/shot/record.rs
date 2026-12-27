@@ -43,8 +43,8 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CURSOR_SHOWING, CURSORINFO, CreatePopupMenu, CreateWindowExW, DI_NORMAL,
     DefWindowProcW, DestroyMenu, DestroyWindow, DrawIconEx, GetCursorInfo, GetCursorPos,
-    GetIconInfo, ICONINFO, MF_CHECKED, MF_DEFAULT, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    RegisterClassW, SW_SHOWNOACTIVATE, SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow,
+    GetIconInfo, ICONINFO, MF_CHECKED, MF_DEFAULT, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, RegisterClassW, SW_SHOWNOACTIVATE, SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, ULW_ALPHA, UpdateLayeredWindow,
     WDA_EXCLUDEFROMCAPTURE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -102,6 +102,7 @@ pub struct RecordOptions {
     pub delay_secs: u32,
     pub capture_cursor: bool,
     pub show_border: bool,
+    pub hide_bar: bool,
 }
 
 impl Default for RecordOptions {
@@ -114,6 +115,7 @@ impl Default for RecordOptions {
             delay_secs: 0,
             capture_cursor: true,
             show_border: false,
+            hide_bar: false,
         }
     }
 }
@@ -452,8 +454,16 @@ pub fn show_record_menu(owner: HWND, opts: &mut RecordOptions) -> bool {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, chk(opts.capture_cursor), 31, pcwstr(&wide("录制鼠标指针")));
             let _ = AppendMenuW(menu, chk(opts.show_border), 32, pcwstr(&wide("显示 2px 红色边框")));
+            let _ = AppendMenuW(menu, chk(opts.hide_bar), 33, pcwstr(&wide("录制时隐藏控制条")));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING | MF_DEFAULT, 100, pcwstr(&wide("● 开始录制")));
+            let _ = AppendMenuW(menu, MF_STRING | MF_DEFAULT, 100, pcwstr(&wide("● 开始录制 (Enter 保存)")));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | MF_GRAYED,
+                0,
+                pcwstr(&wide("Space 暂停 · Esc 取消")),
+            );
 
             let _ = SetForegroundWindow(owner);
             let res = TrackPopupMenu(
@@ -480,6 +490,7 @@ pub fn show_record_menu(owner: HWND, opts: &mut RecordOptions) -> bool {
             23 => opts.delay_secs = 5,
             31 => opts.capture_cursor = !opts.capture_cursor,
             32 => opts.show_border = !opts.show_border,
+            33 => opts.hide_bar = !opts.hide_bar,
             41 => opts.quality = RecordQuality::Low,
             42 => opts.quality = RecordQuality::Medium,
             43 => opts.quality = RecordQuality::High,
