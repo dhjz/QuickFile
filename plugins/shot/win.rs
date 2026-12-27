@@ -28,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::capture;
 use super::config::{self, SaveFormat, ShotConfig};
 use super::ocr;
+use super::record::{self, RecordOptions, RecordSession};
 use super::stitch::{self, StitchResult, Stitcher};
 use super::ui::{
     self, AnnotKind, AnnotTool, Annotation, CpuiPanel, Handle, PREVIEW_BAR_LOG_H, PreviewBarAction,
@@ -50,8 +51,10 @@ const TIMER_SCROLL: usize = 1;
 const TIMER_TOAST: usize = 2;
 const TIMER_FOLLOW_MONITOR: usize = 3;
 const TIMER_DELAY: usize = 4;
+const TIMER_RECORD: usize = 5;
 
 const SCROLL_TICK_MS: u32 = 40;
+const RECORD_TICK_MS: u32 = 200;
 const FOLLOW_MONITOR_MS: u32 = 60;
 /// 发送滚轮后等待画面开始变化的最大超时（毫秒）——兼容高延迟远程桌面。
 const WAIT_CHANGE_TIMEOUT_MS: u64 = 1000;
@@ -189,6 +192,8 @@ fn run_thread(cfg: ShotConfig, tx: std::sync::mpsc::Sender<Result<usize, String>
             last_selection: None,
             toast_path: None,
             delay_left: 0,
+            pending_record: None,
+            record_opts: RecordOptions::default(),
             cursor_handle: None,
         };
         APP.with(|cell| *cell.borrow_mut() = Some(app));
@@ -312,6 +317,12 @@ struct ScrollState {
     dot_color: Color,
 }
 
+struct RecordState {
+    session: RecordSession,
+    status_text: String,
+    dot_color: Color,
+}
+
 enum Mode {
     Idle,
     Select {
@@ -326,6 +337,7 @@ enum Mode {
         active_annot: Option<Annotation>,
     },
     Scroll(ScrollState),
+    Record(RecordState),
     Preview {
         pixels: Vec<u8>,
         w: u32,
@@ -354,6 +366,8 @@ struct ShotApp {
     last_selection: Option<Rect>,
     toast_path: Option<PathBuf>,
     delay_left: u32,
+    pending_record: Option<Rect>,
+    record_opts: RecordOptions,
     cursor_handle: Option<Handle>,
 }
 
@@ -370,10 +384,16 @@ impl ShotApp {
                     HOTKEY_SCROLL_PAUSE if matches!(self.mode, Mode::Scroll(_)) => {
                         self.toggle_scroll_pause();
                     }
+                    HOTKEY_SCROLL_PAUSE if matches!(self.mode, Mode::Record(_)) => {
+                        self.toggle_record_pause();
+                    }
                     HOTKEY_SCROLL_FINISH if matches!(self.mode, Mode::Scroll(_)) => {
                         self.finish_scroll_to_preview();
                     }
-                    HOTKEY_SCROLL_CANCEL if matches!(self.mode, Mode::Scroll(_)) => {
+                    HOTKEY_SCROLL_FINISH if matches!(self.mode, Mode::Record(_)) => {
+                        self.finish_record();
+                    }
+                    HOTKEY_SCROLL_CANCEL if matches!(self.mode, Mode::Scroll(_) | Mode::Record(_)) => {
                         self.cancel_all();
                     }
                     _ => {}
@@ -387,6 +407,9 @@ impl ShotApp {
             WM_TIMER => {
                 if wp.0 == TIMER_SCROLL {
                     self.tick_scroll();
+                    true
+                } else if wp.0 == TIMER_RECORD {
+                    self.tick_record();
                     true
                 } else if wp.0 == TIMER_FOLLOW_MONITOR {
                     self.poll_follow_monitor();
@@ -613,14 +636,18 @@ impl ShotApp {
             unsafe {
                 let _ = KillTimer(Some(self.host), TIMER_DELAY);
             }
+            let was_record = self.pending_record.take().is_some();
             self.delay_left = 0;
-            self.show_toast("已取消延时截图", "", false);
+            self.show_toast(if was_record { "已取消延时录屏" } else { "已取消延时截图" }, "", false);
             return;
         }
         match &self.mode {
             Mode::Select { .. } => self.cancel_all(),
             Mode::Scroll(_) => {
                 self.show_toast("正在滚动长截图", "请先完成或取消当前截图", false);
+            }
+            Mode::Record(_) => {
+                self.show_toast("正在录屏", "请先完成或取消当前录制", false);
             }
             Mode::Preview { .. } => {
                 unsafe {
@@ -634,8 +661,19 @@ impl ShotApp {
 
     fn start_delay_shot(&mut self, secs: u32) {
         self.cancel_all();
+        self.pending_record = None;
         self.delay_left = secs.max(1);
         self.show_toast_raw("延时截图中", &format!("{} 秒后进入框选（再按热键取消）", self.delay_left), true, false, 1500);
+        unsafe {
+            SetTimer(Some(self.host), TIMER_DELAY, 1000, None);
+        }
+    }
+
+    fn start_delay_record(&mut self, region: Rect, secs: u32) {
+        self.cancel_all();
+        self.pending_record = Some(region);
+        self.delay_left = secs.max(1);
+        self.show_toast_raw("延时录屏中", &format!("{} 秒后开始录制（再按热键取消）", self.delay_left), true, false, 1500);
         unsafe {
             SetTimer(Some(self.host), TIMER_DELAY, 1000, None);
         }
@@ -650,10 +688,19 @@ impl ShotApp {
             }
             UiWindows::hide(self.ui.toast);
             self.toast_panel = None;
-            self.start_select();
+            if let Some(region) = self.pending_record.take() {
+                self.start_record(region);
+            } else {
+                self.start_select();
+            }
         } else {
             self.delay_left -= 1;
-            self.show_toast_raw("延时截图中", &format!("{} 秒后进入框选（再按热键取消）", self.delay_left), true, false, 1500);
+            let (title, hint) = if self.pending_record.is_some() {
+                ("延时录屏中", format!("{} 秒后开始录制（再按热键取消）", self.delay_left))
+            } else {
+                ("延时截图中", format!("{} 秒后进入框选（再按热键取消）", self.delay_left))
+            };
+            self.show_toast_raw(title, &hint, true, false, 1500);
         }
     }
 
@@ -1039,6 +1086,22 @@ impl ShotApp {
                 ToolbarAction::ManualScroll => {
                     self.last_selection = Some(sel);
                     self.start_scroll(sel, false);
+                }
+                ToolbarAction::Record => {
+                    if record::show_record_menu(self.ui.toolbar, &mut self.record_opts) {
+                        self.last_selection = Some(sel);
+                        let delay = self.record_opts.delay_secs;
+                        if delay > 0 {
+                            self.start_delay_record(sel, delay);
+                        } else {
+                            self.start_record(sel);
+                        }
+                    } else {
+                        unsafe {
+                            let _ = SetForegroundWindow(self.ui.overlay);
+                        }
+                        self.redraw_select();
+                    }
                 }
                 ToolbarAction::DelayShot => {
                     let picked = ui::show_delay_menu(self.ui.toolbar);
@@ -1499,15 +1562,33 @@ impl ShotApp {
 
     fn on_scroll_bar_mouse(&mut self, msg: u32, x: i32, y: i32) {
         let mut action = None;
-        if let (Some(panel), Mode::Scroll(st)) = (self.scroll_panel.as_mut(), &self.mode) {
-            let mut app = ScrollBarApp {
-                status_text: st.status_text.clone(),
-                dot_color: st.dot_color,
-                height: st.stitcher.height(),
-                frames: st.frames,
-                paused: st.paused,
-                manual_only: st.manual_only,
-                clicked: None,
+        let is_record = matches!(self.mode, Mode::Record(_));
+        if let Some(panel) = self.scroll_panel.as_mut() {
+            let mut app = match &self.mode {
+                Mode::Scroll(st) => ScrollBarApp {
+                    status_text: st.status_text.clone(),
+                    dot_color: st.dot_color,
+                    detail_text: format!("{} px · {} 帧", st.stitcher.height(), st.frames),
+                    paused: st.paused,
+                    manual_only: st.manual_only,
+                    clicked: None,
+                },
+                Mode::Record(st) => {
+                    let s = st.session.stats();
+                    ScrollBarApp {
+                        status_text: st.status_text.clone(),
+                        dot_color: st.dot_color,
+                        detail_text: format!(
+                            "{} · {}",
+                            record::format_duration(s.elapsed_ms),
+                            record::format_bytes(s.file_bytes)
+                        ),
+                        paused: s.paused,
+                        manual_only: false,
+                        clicked: None,
+                    }
+                }
+                _ => return,
             };
             match msg {
                 WM_MOUSEMOVE => panel.pointer_move(x, y, &mut app),
@@ -1518,10 +1599,18 @@ impl ShotApp {
             action = app.clicked;
         }
         if let Some(act) = action {
-            match act {
-                ScrollBarAction::TogglePause => self.toggle_scroll_pause(),
-                ScrollBarAction::Finish => self.finish_scroll_to_preview(),
-                ScrollBarAction::Cancel => self.cancel_all(),
+            if is_record {
+                match act {
+                    ScrollBarAction::TogglePause => self.toggle_record_pause(),
+                    ScrollBarAction::Finish => self.finish_record(),
+                    ScrollBarAction::Cancel => self.cancel_all(),
+                }
+            } else {
+                match act {
+                    ScrollBarAction::TogglePause => self.toggle_scroll_pause(),
+                    ScrollBarAction::Finish => self.finish_scroll_to_preview(),
+                    ScrollBarAction::Cancel => self.cancel_all(),
+                }
             }
         }
     }
@@ -1891,8 +1980,7 @@ impl ShotApp {
             let mut app = ScrollBarApp {
                 status_text: st.status_text.clone(),
                 dot_color: st.dot_color,
-                height: st.stitcher.height(),
-                frames: st.frames,
+                detail_text: format!("{} px · {} 帧", st.stitcher.height(), st.frames),
                 paused: st.paused,
                 manual_only: st.manual_only,
                 clicked: None,
@@ -1903,6 +1991,174 @@ impl ShotApp {
                 panel.render(&mut app);
             }
         }
+    }
+
+    fn start_record(&mut self, region: Rect) {
+        self.ui.pass_through(true);
+        UiWindows::hide(self.ui.toolbar);
+        UiWindows::hide(self.ui.overlay);
+        unsafe {
+            let _ = KillTimer(Some(self.host), TIMER_TOAST);
+        }
+        UiWindows::hide(self.ui.toast);
+        self.toast_path = None;
+
+        let dir = self.cfg.save_dir_resolved();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.cancel_all();
+            self.show_toast("录屏启动失败", &format!("创建保存目录失败: {e}"), false);
+            return;
+        }
+        let path = record::next_record_path(&dir);
+        let opts = self.record_opts;
+        let session = match RecordSession::start(region, path, opts) {
+            Ok(s) => s,
+            Err(e) => {
+                self.cancel_all();
+                self.show_toast("录屏启动失败", &e, false);
+                return;
+            }
+        };
+        log::info(format!(
+            "[shot] start_record region={}x{} fps={} audio={:?} cursor={} path={}",
+            region.w,
+            region.h,
+            opts.fps,
+            opts.audio,
+            opts.capture_cursor,
+            session.path().display()
+        ));
+        self.mode = Mode::Record(RecordState {
+            session,
+            status_text: "录制中".into(),
+            dot_color: Color::hex(0xef4444),
+        });
+        self.register_scroll_hotkeys();
+
+        let scale = self.scale;
+        let bar_w = (SCROLL_BAR_LOG_W * scale) as i32;
+        let bar_h = (SCROLL_BAR_LOG_H * scale) as i32;
+        let sx = (region.x + (region.w - bar_w) / 2)
+            .clamp(self.full.x + 8, (self.full.x + self.full.w - bar_w - 8).max(self.full.x + 8));
+        let sy = if region.y + region.h + 10 + bar_h <= self.full.y + self.full.h {
+            region.y + region.h + 10
+        } else if region.y >= self.full.y + bar_h + 10 {
+            region.y - bar_h - 10
+        } else {
+            self.full.y + self.full.h - bar_h - 16
+        };
+        let _ = Self::ensure_panel(
+            &mut self.scroll_panel,
+            self.ui.scroll_bar,
+            SCROLL_BAR_LOG_W,
+            SCROLL_BAR_LOG_H,
+            scale,
+            true,
+        );
+        self.render_record_bar(true);
+        UiWindows::show_at(self.ui.scroll_bar, Rect::new(sx, sy, bar_w, bar_h));
+        unsafe {
+            SetTimer(Some(self.host), TIMER_RECORD, RECORD_TICK_MS, None);
+        }
+    }
+
+    fn tick_record(&mut self) {
+        let mut notice = None;
+        let mut fatal = None;
+        if let Mode::Record(st) = &mut self.mode {
+            let s = st.session.stats();
+            if let Some(n) = s.notice {
+                notice = Some(n);
+            }
+            if let Some(err) = s.error {
+                fatal = Some(err);
+            }
+        } else {
+            return;
+        }
+        if let Some(n) = notice {
+            log::warn(format!("[shot] record notice: {n}"));
+            self.show_toast("音频提示", &n, false);
+        }
+        if let Some(err) = fatal {
+            self.stop_record_infra();
+            self.mode = Mode::Idle;
+            trim_working_set();
+            self.show_toast("录屏异常中断", &err, false);
+            return;
+        }
+        self.render_record_bar(false);
+    }
+
+    fn toggle_record_pause(&mut self) {
+        if let Mode::Record(st) = &mut self.mode {
+            let next = !st.session.is_paused();
+            st.session.set_paused(next);
+            if next {
+                st.status_text = "已暂停".into();
+                st.dot_color = Color::hex(0xf59e0b);
+            } else {
+                st.status_text = "录制中".into();
+                st.dot_color = Color::hex(0xef4444);
+            }
+        }
+        self.render_record_bar(false);
+    }
+
+    fn render_record_bar(&mut self, force: bool) {
+        if let (Some(panel), Mode::Record(st)) = (self.scroll_panel.as_mut(), &self.mode) {
+            let s = st.session.stats();
+            let mut app = ScrollBarApp {
+                status_text: st.status_text.clone(),
+                dot_color: st.dot_color,
+                detail_text: format!(
+                    "{} · {}",
+                    record::format_duration(s.elapsed_ms),
+                    record::format_bytes(s.file_bytes)
+                ),
+                paused: s.paused,
+                manual_only: false,
+                clicked: None,
+            };
+            if force {
+                panel.present_force(&mut app);
+            } else {
+                panel.render(&mut app);
+            }
+        }
+    }
+
+    fn finish_record(&mut self) {
+        self.stop_record_infra();
+        let Mode::Record(st) = std::mem::replace(&mut self.mode, Mode::Idle) else {
+            return;
+        };
+        let res = st.session.finish();
+        self.scroll_panel = None;
+        self.ui.dib = None;
+        self.toolbar_panel = None;
+        trim_working_set();
+        match res {
+            Ok((path, ms, bytes)) => {
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("recording.mp4");
+                self.show_save_toast(
+                    "录屏已保存",
+                    &format!("{} · {} · {name}", record::format_duration(ms), record::format_bytes(bytes)),
+                    &path,
+                );
+            }
+            Err(e) => {
+                self.show_toast("录屏保存失败", &e, false);
+            }
+        }
+    }
+
+    fn stop_record_infra(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.host), TIMER_RECORD);
+        }
+        self.unregister_scroll_hotkeys();
+        UiWindows::hide(self.ui.scroll_bar);
     }
 
     fn finish_scroll_to_preview(&mut self) {
@@ -2340,6 +2596,10 @@ impl ShotApp {
 
     fn cancel_all(&mut self) {
         self.stop_scroll_infra();
+        self.stop_record_infra();
+        if let Mode::Record(st) = std::mem::replace(&mut self.mode, Mode::Idle) {
+            st.session.cancel();
+        }
         unsafe {
             let _ = KillTimer(Some(self.host), TIMER_FOLLOW_MONITOR);
             let _ = ReleaseCapture();
@@ -2368,6 +2628,7 @@ impl ShotApp {
             let _ = KillTimer(Some(self.host), TIMER_DELAY);
         }
         self.delay_left = 0;
+        self.pending_record = None;
         self.toast_path = None;
         UiWindows::hide(self.ui.toast);
         if self.hotkey_registered {

@@ -1,6 +1,6 @@
 [package]
 name = "files-cpui"
-version = "1.2.4"
+version = "1.2.5"
 edition = "2024"
 rust-version = "1.89"
 description = "QuickFile · 速览文件：CPUI 纯 CPU 渲染的快捷桌面文件箱，透明置顶、文件夹分组、资源管理器式交互"
@@ -66,6 +66,8 @@ windows = { version = "0.62", optional = true, features = [
   "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Imaging",
+  "Win32_Media_Audio",
+  "Win32_Media_MediaFoundation",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_DataExchange",

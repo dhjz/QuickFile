@@ -3,6 +3,7 @@
 mod capture;
 mod config;
 pub mod ocr;
+mod record;
 mod stitch;
 mod ui;
 mod win;

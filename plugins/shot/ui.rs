@@ -143,6 +143,7 @@ pub enum ToolbarAction {
     Undo,
     AutoScroll,
     ManualScroll,
+    Record,
     DelayShot,
     ScanQr,
     Ocr,
@@ -175,8 +176,8 @@ pub enum PreviewBarAction {
 }
 
 // 逻辑尺寸（实际物理尺寸会乘以显示器 DPI scale）
-pub const TOOLBAR_LOG_W: f32 = 620.0;
-pub const TOOLBAR_OCR_LOG_W: f32 = 674.0;
+pub const TOOLBAR_LOG_W: f32 = 674.0;
+pub const TOOLBAR_OCR_LOG_W: f32 = 728.0;
 pub const TOOLBAR_LOG_H: f32 = 44.0;
 pub const SCROLL_BAR_LOG_W: f32 = 520.0;
 pub const SCROLL_BAR_LOG_H: f32 = 54.0;
@@ -504,6 +505,9 @@ impl App for ToolbarApp {
                     if ui.button("手动").icon(IconName::ChevronDown).small().tooltip("手动滚动长截图 (M)").clicked() {
                         self.clicked = Some(ToolbarAction::ManualScroll);
                     }
+                    if ui.button("录屏").small().tooltip("区域录屏 (MP4)").clicked() {
+                        self.clicked = Some(ToolbarAction::Record);
+                    }
                     if ui.button("").icon(IconName::Timer).icon_only().small().tooltip("延时截图 (3s/5s)").clicked() {
                         self.clicked = Some(ToolbarAction::DelayShot);
                     }
@@ -537,8 +541,7 @@ impl App for ToolbarApp {
 pub struct ScrollBarApp {
     pub status_text: String,
     pub dot_color: Color,
-    pub height: u32,
-    pub frames: u32,
+    pub detail_text: String,
     pub paused: bool,
     pub manual_only: bool,
     pub clicked: Option<ScrollBarAction>,
@@ -568,7 +571,7 @@ impl App for ScrollBarApp {
                     ui.container(Style::row().w(8.0).h(8.0).rounded(999).bg(self.dot_color));
                     ui.container(Style::column().gap(1)).children(|ui| {
                         ui.text(&self.status_text).text_size(13.0).text_color(fg);
-                        ui.text(format!("{} px · {} 帧", self.height, self.frames))
+                        ui.text(&self.detail_text)
                             .text_size(12.5)
                             .text_color(muted);
                     });
