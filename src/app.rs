@@ -195,6 +195,7 @@ pub(crate) enum TrayClick {
     Settings,
     Refresh,
     OpenProgramDir,
+    TurnOffScreen,
     CheckUpdate,
     Plugin(usize),
     HttpServer(u16),
@@ -3112,7 +3113,7 @@ impl FilesApp {
         let raw_h = if from_ball {
             let http_count = crate::http_server::list().len();
             let http_h = if http_count > 0 { 9.0 + (http_count + 1) as f32 * 28.0 } else { 0.0 };
-            let extra_rows = 2 + self.plugins.len(); // 固定悬浮球 + 已启用插件 + 退出
+            let extra_rows = 3 + self.plugins.len(); // 固定悬浮球 + 已启用插件 + 一键息屏 + 退出
             list_h + 13.0 + (extra_rows as f32 * 28.0) + http_h + 12.0
         } else {
             list_h + 12.0
@@ -3197,6 +3198,7 @@ impl FilesApp {
         let mut toggle_plugin: Option<usize> = None;
         let mut open_http_port: Option<u16> = None;
         let mut stop_all_http = false;
+        let mut turn_off_screen = false;
         let mut quit_clicked = false;
         let divider_col = if dark { Color::hex(0x2f3542) } else { Color::hex(0xe5e7eb) };
         let plugin_labels: Vec<String> = self.plugins.iter().map(|p| p.label.clone()).collect();
@@ -3372,6 +3374,29 @@ impl FilesApp {
                     }
                 }
 
+                let off_id = base_idx + 950;
+                let off_hovered = self.quick_win_hover == Some(off_id);
+                let (_, off_resp) = ui.container(
+                    cpui::Style::row()
+                        .w_fill()
+                        .px(6)
+                        .py(5)
+                        .gap(6)
+                        .items_center()
+                        .rounded(4)
+                        .when(off_hovered, |s| s.bg(hover_bg)),
+                )
+                .children_with_response(|ui| {
+                    ui.icon(IconName::Moon).size(14).text_color(file_col);
+                    ui.text("一键息屏").text_size(12.5);
+                });
+                if off_resp.hovered() {
+                    next_hover = Some(off_id);
+                }
+                if off_resp.clicked() {
+                    turn_off_screen = true;
+                }
+
                 let quit_id = base_idx + 1 + plugin_labels.len();
                 let quit_hovered = self.quick_win_hover == Some(quit_id);
                 let (_, quit_resp) = ui.container(
@@ -3397,6 +3422,14 @@ impl FilesApp {
             }
         });
         self.quick_win_hover = next_hover;
+
+        if turn_off_screen {
+            #[cfg(windows)]
+            win::turn_off_screen();
+            ui.hide_window();
+            self.quick_win_open = false;
+            return;
+        }
 
         if quit_clicked {
             self.pending_quit = true;
@@ -4847,6 +4880,10 @@ impl App for FilesApp {
                                 let ok = win::open_program_dir();
                                 self.set_status(if ok { "已打开程序所在目录" } else { "打开程序所在目录失败" });
                             }
+                        }
+                        TrayClick::TurnOffScreen => {
+                            #[cfg(windows)]
+                            win::turn_off_screen();
                         }
                         TrayClick::CheckUpdate => {
                             if !app.is_window_visible(main_window()) {

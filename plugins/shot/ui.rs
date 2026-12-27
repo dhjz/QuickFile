@@ -960,7 +960,7 @@ impl UiWindows {
         let is_snap_only = selection.is_none() && snap_rect.is_some();
 
         let mut badge_info: Option<(String, i32, i32)> = None;
-        let mut color_info: Option<(String, i32, i32)> = None;
+        let mut color_lines: Vec<(String, i32, i32, u32)> = Vec::new();
 
         if let Some(sel) = active.filter(|s| s.w >= 2 && s.h >= 2) {
             let local = Rect::new(sel.x - full.x, sel.y - full.y, sel.w, sel.h);
@@ -1027,7 +1027,7 @@ impl UiWindows {
             darken(&mut dib.pixels, w, h, Rect::new(0, 0, w as i32, h as i32), 0.54);
         }
 
-        // 框选前的轻量化取色条（无放大镜）
+        // 框选前的取色放大镜面板（含像素网格、十字准星、HEX / RGB / 坐标）
         if selection.is_none() {
             if let Some((hx, hy)) = hover_pt {
                 let lx = (hx - full.x).clamp(0, w as i32 - 1);
@@ -1037,22 +1037,103 @@ impl UiWindows {
                     let b = frozen[idx];
                     let g = frozen[idx + 1];
                     let r = frozen[idx + 2];
-                    let label = format!("#{:02X}{:02X}{:02X} · C复制", r, g, b);
+                    let label1 = format!("#{:02X}{:02X}{:02X} · C复制", r, g, b);
+                    let label2 = format!("RGB({r}, {g}, {b})");
+                    let label3 = format!("POS({hx}, {hy})");
+                    let sample = 15i32;
+                    let half = sample / 2;
+                    let cell = (10.0 * scale).round().max(8.0) as i32;
+                    let mag_size = sample * cell;
                     let pad_x = (8.0 * scale).round() as i32;
-                    let pad_y = (5.0 * scale).round() as i32;
+                    let pad_y = (6.0 * scale).round() as i32;
+                    let row_gap = (4.0 * scale).round() as i32;
+                    let line_h = font_px + (2.0 * scale).round() as i32;
                     let sw = (font_px - 1).max(12);
                     let sw_gap = (6.0 * scale).round() as i32;
-                    let cw = pad_x * 2 + sw + sw_gap + est_text_width(&label, font_px);
-                    let ch = font_px + pad_y * 2;
+                    let row1_w = sw + sw_gap + est_text_width(&label1, font_px);
+                    let inner_w = mag_size
+                        .max(row1_w)
+                        .max(est_text_width(&label2, font_px))
+                        .max(est_text_width(&label3, font_px));
+                    let cw = pad_x * 2 + inner_w;
+                    let ch = pad_y * 2 + mag_size + row_gap * 3 + line_h * 3;
                     let off = (18.0 * scale).round() as i32;
                     let cx = if lx + off + cw <= w as i32 - 4 { lx + off } else { (lx - off - cw).max(4) };
                     let cy = if ly + off + ch <= h as i32 - 4 { ly + off } else { (ly - off - ch).max(4) };
                     fill_solid(&mut dib.pixels, w, h, Rect::new(cx, cy, cw, ch), 0x29, 0x20, 0x1a, 255);
                     stroke_rect(&mut dib.pixels, w, h, Rect::new(cx, cy, cw, ch), 1, [0x50, 0x44, 0x3b, 255]);
-                    let sy = cy + (ch - sw) / 2;
+
+                    // 放大镜采样区（从原始未暗化 frozen 缓冲做最近邻放大）
+                    let mx = cx + (cw - mag_size) / 2;
+                    let my = cy + pad_y;
+                    for dy in 0..sample {
+                        let sy = ly + dy - half;
+                        for dx in 0..sample {
+                            let sx = lx + dx - half;
+                            let (pb, pg, pr) = if sx >= 0 && sx < w as i32 && sy >= 0 && sy < h as i32 {
+                                let sidx = ((sy as usize) * (w as usize) + (sx as usize)) * 4;
+                                if sidx + 2 < frozen.len() {
+                                    (frozen[sidx], frozen[sidx + 1], frozen[sidx + 2])
+                                } else {
+                                    (0x14, 0x14, 0x14)
+                                }
+                            } else {
+                                (0x14, 0x14, 0x14)
+                            };
+                            fill_solid(
+                                &mut dib.pixels,
+                                w,
+                                h,
+                                Rect::new(mx + dx * cell, my + dy * cell, cell, cell),
+                                pb,
+                                pg,
+                                pr,
+                                255,
+                            );
+                        }
+                    }
+
+                    // 自适应像素网格线（亮处微暗、暗处微亮，避免在中灰底上消失）
+                    let nudge_px = |px: &mut [u8]| {
+                        let luma = (px[2] as u16 * 3 + px[1] as u16 * 6 + px[0] as u16) / 10;
+                        let delta: i16 = if luma > 128 { -32 } else { 32 };
+                        px[0] = (px[0] as i16 + delta).clamp(0, 255) as u8;
+                        px[1] = (px[1] as i16 + delta).clamp(0, 255) as u8;
+                        px[2] = (px[2] as i16 + delta).clamp(0, 255) as u8;
+                    };
+                    for i in 1..sample {
+                        let gx = mx + i * cell;
+                        if gx >= 0 && gx < w as i32 {
+                            for py in my.max(0)..(my + mag_size).min(h as i32) {
+                                let p = ((py as u32 * w + gx as u32) as usize) * 4;
+                                nudge_px(&mut dib.pixels[p..p + 4]);
+                            }
+                        }
+                        let gy = my + i * cell;
+                        if gy >= 0 && gy < h as i32 {
+                            for px in mx.max(0)..(mx + mag_size).min(w as i32) {
+                                let p = ((gy as u32 * w + px as u32) as usize) * 4;
+                                nudge_px(&mut dib.pixels[p..p + 4]);
+                            }
+                        }
+                    }
+
+                    // 十字准星与中心像素双色框
+                    let mid_x = mx + half * cell;
+                    let mid_y = my + half * cell;
+                    stroke_rect(&mut dib.pixels, w, h, Rect::new(mx, mid_y, mag_size, cell), 1, [0xf6, 0x82, 0x3b, 255]);
+                    stroke_rect(&mut dib.pixels, w, h, Rect::new(mid_x, my, cell, mag_size), 1, [0xf6, 0x82, 0x3b, 255]);
+                    stroke_rect(&mut dib.pixels, w, h, Rect::new(mid_x - 1, mid_y - 1, cell + 2, cell + 2), 1, [0x00, 0x00, 0x00, 255]);
+                    stroke_rect(&mut dib.pixels, w, h, Rect::new(mid_x, mid_y, cell, cell), 1, [0xff, 0xff, 0xff, 255]);
+                    stroke_rect(&mut dib.pixels, w, h, Rect::new(mx, my, mag_size, mag_size), 1, [0x50, 0x44, 0x3b, 255]);
+
+                    let y1 = my + mag_size + row_gap;
+                    let sy = y1 + (line_h - sw) / 2;
                     fill_solid(&mut dib.pixels, w, h, Rect::new(cx + pad_x, sy, sw, sw), b, g, r, 255);
                     stroke_rect(&mut dib.pixels, w, h, Rect::new(cx + pad_x, sy, sw, sw), 1, [0xcc, 0xcc, 0xcc, 255]);
-                    color_info = Some((label, cx + pad_x + sw + sw_gap, cy + pad_y - 1));
+                    color_lines.push((label1, cx + pad_x + sw + sw_gap, y1, rgb(245, 247, 250)));
+                    color_lines.push((label2, cx + pad_x, y1 + line_h + row_gap, rgb(195, 203, 214)));
+                    color_lines.push((label3, cx + pad_x, y1 + (line_h + row_gap) * 2, rgb(175, 185, 198)));
                 }
             }
         }
@@ -1076,8 +1157,8 @@ impl UiWindows {
         if let Some((txt, tx, ty)) = badge_info {
             draw_text_px(dib.hdc, tx, ty, &txt, font_px, rgb(255, 255, 255), true);
         }
-        if let Some((txt, tx, ty)) = color_info {
-            draw_text_px(dib.hdc, tx, ty, &txt, font_px, rgb(245, 247, 250), false);
+        for (txt, tx, ty, col) in color_lines {
+            draw_text_px(dib.hdc, tx, ty, &txt, font_px, col, false);
         }
         if let Some((hint, hx, hy)) = hint_info {
             draw_text_px(dib.hdc, hx, hy, hint, font_px, rgb(240, 244, 250), false);

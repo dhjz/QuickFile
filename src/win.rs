@@ -311,6 +311,9 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let mut upd_text: Vec<u16> = "检查更新".encode_utf16().collect();
     upd_text.push(0);
     unsafe { AppendMenuW(menu, MF_STRING, 6, upd_text.as_ptr()); }
+    let mut off_text: Vec<u16> = "一键息屏".encode_utf16().collect();
+    off_text.push(0);
+    unsafe { AppendMenuW(menu, MF_STRING, 10, off_text.as_ptr()); }
     let mut quit_text: Vec<u16> = "退出".encode_utf16().collect();
     quit_text.push(0);
     unsafe { AppendMenuW(menu, MF_STRING, 4, quit_text.as_ptr()); }
@@ -333,6 +336,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         7 => Some(TrayClick::ToggleAutoStart),
         8 => Some(TrayClick::ToggleBallPinned),
         9 => Some(TrayClick::OpenProgramDir),
+        10 => Some(TrayClick::TurnOffScreen),
         n if (100..200).contains(&n) => Some(TrayClick::Plugin((n - 100) as usize)),
         250 => Some(TrayClick::StopAllHttpServers),
         n if (200..250).contains(&n) => http_servers.get((n - 200) as usize).map(|s| TrayClick::HttpServer(s.port)),
@@ -754,6 +758,19 @@ pub fn open_program_dir() -> bool {
         return false;
     };
     shell_open(&dir.to_string_lossy())
+}
+
+/// 延迟 1 秒后关闭显示器（不锁屏），避免松开鼠标时瞬间唤醒。
+pub fn turn_off_screen() {
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        const HWND_BROADCAST: HWND = 0xffff as HWND;
+        const WM_SYSCOMMAND: u32 = 0x0112;
+        const SC_MONITORPOWER: usize = 0xf170;
+        unsafe {
+            PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2);
+        }
+    });
 }
 
 /// 打开文件所在目录并选中（资源管理器风格）。同样异步，避免卡 UI。

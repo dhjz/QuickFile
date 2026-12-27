@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
     GetCursorPos, GetMessageW, HHOOK, IDC_ARROW, IDC_CROSS, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
     IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LLMHF_INJECTED, LoadCursorW, MSLLHOOKSTRUCT, PostMessageW,
-    RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowsHookExW, ShowWindow,
+    RegisterClassW, SetCursor, SetCursorPos, SetForegroundWindow, SetTimer, SetWindowsHookExW, ShowWindow,
     SW_HIDE, SW_SHOW, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_CLOSE,
     WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SIZE,
@@ -1134,7 +1134,7 @@ impl ShotApp {
                         self.last_selection = Some(r);
                         self.start_scroll(r, false);
                     }
-                } else if let Some(r) = sel {
+                } else {
                     let step = if shift { 10 } else { 1 };
                     let (dx, dy) = match vk {
                         v if v == VK_LEFT.0 as u32 => (-step, 0),
@@ -1144,21 +1144,48 @@ impl ShotApp {
                         _ => (0, 0),
                     };
                     if dx != 0 || dy != 0 {
-                        let next = if ctrl {
-                            Rect::new(
-                                r.x,
-                                r.y,
-                                (r.w + dx).clamp(16, (self.full.x + self.full.w - r.x).max(16)),
-                                (r.h + dy).clamp(16, (self.full.y + self.full.h - r.y).max(16)),
-                            )
+                        if let Some(r) = sel {
+                            let next = if ctrl {
+                                Rect::new(
+                                    r.x,
+                                    r.y,
+                                    (r.w + dx).clamp(16, (self.full.x + self.full.w - r.x).max(16)),
+                                    (r.h + dy).clamp(16, (self.full.y + self.full.h - r.y).max(16)),
+                                )
+                            } else {
+                                Rect::new(r.x + dx, r.y + dy, r.w, r.h).clamp_into(self.full)
+                            };
+                            if let Mode::Select { selection, .. } = &mut self.mode {
+                                *selection = Some(next);
+                            }
+                            self.last_selection = Some(next);
+                            self.redraw_select();
                         } else {
-                            Rect::new(r.x + dx, r.y + dy, r.w, r.h).clamp_into(self.full)
-                        };
-                        if let Mode::Select { selection, .. } = &mut self.mode {
-                            *selection = Some(next);
+                            let full = self.full;
+                            let moved = if let Mode::Select {
+                                snap_rects,
+                                snap_rect,
+                                drag: None,
+                                hover_pt,
+                                ..
+                            } = &mut self.mode
+                            {
+                                let (hx, hy) = hover_pt.unwrap_or((full.x, full.y));
+                                let nx = (hx + dx).clamp(full.x, full.x + full.w.max(1) - 1);
+                                let ny = (hy + dy).clamp(full.y, full.y + full.h.max(1) - 1);
+                                *hover_pt = Some((nx, ny));
+                                *snap_rect = find_snap(snap_rects, nx, ny);
+                                Some((nx, ny))
+                            } else {
+                                None
+                            };
+                            if let Some((nx, ny)) = moved {
+                                unsafe {
+                                    let _ = SetCursorPos(nx, ny);
+                                }
+                                self.redraw_select();
+                            }
                         }
-                        self.last_selection = Some(next);
-                        self.redraw_select();
                     }
                 }
             }
