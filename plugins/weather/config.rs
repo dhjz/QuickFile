@@ -74,6 +74,27 @@ impl WeatherConfig {
         let raw = Path::new(&self.cache_file);
         if raw.is_absolute() { raw.to_path_buf() } else { crate::config::data_dir().join(raw) }
     }
+
+    pub fn to_toml_section(&self) -> String {
+        let names: Vec<String> = self.places.iter().map(|p| format!("\"{}\"", p.name.replace('"', "\\\""))).collect();
+        let lats: Vec<String> = self.places.iter().map(|p| format!("{}", p.lat)).collect();
+        let lons: Vec<String> = self.places.iter().map(|p| format!("{}", p.lon)).collect();
+        [
+            "[weather]".to_string(),
+            format!("enabled = {}", self.enabled),
+            format!("theme = \"{}\"", self.theme),
+            format!("title = \"{}\"", self.title.replace('"', "\\\"")),
+            format!("places = [{}]", names.join(", ")),
+            format!("latitudes = [{}]", lats.join(", ")),
+            format!("longitudes = [{}]", lons.join(", ")),
+            format!("weather_cache_minutes = {}", self.cache_minutes),
+            format!("show_clock = {}", self.show_clock),
+            format!("margin = {}", self.margin),
+            format!("card_width = {}", self.card_width),
+            format!("cache_file = \"{}\"", self.cache_file.replace('"', "\\\"")),
+            format!("api_timeout_secs = {}", self.api_timeout_secs),
+        ].join("\n")
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -12,7 +12,9 @@ mod http_server;
 mod log;
 mod monitor_desktop;
 mod plugins;
+mod plugins_config;
 mod settings;
+mod settings_ui;
 mod updater;
 #[cfg(windows)]
 mod win;
@@ -21,6 +23,11 @@ use app::FilesApp;
 use config::Config;
 
 fn main() {
+    if std::env::args().any(|a| a == "--settings") {
+        log::info("===== 打开插件设置窗口 =====");
+        settings_ui::run_settings_process();
+        return;
+    }
     log::info("===== 启动 =====");
 
     #[cfg(windows)]

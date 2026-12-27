@@ -2,7 +2,7 @@
 
 mod app;
 mod clipboard;
-mod config;
+pub mod config;
 mod imap;
 mod mime;
 mod otp;

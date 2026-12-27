@@ -561,7 +561,7 @@ pub fn exe_ports(_exe_path: &Path) -> Result<Vec<PortEntry>, String> {
 // ── 4. 图片二维码识别（复用插件版 windows WIC + rqrr）─────────────────────
 
 #[cfg(all(windows, feature = "plugin-shot"))]
-pub fn decode_qr_file(path: &Path) -> Result<Vec<String>, String> {
+pub fn load_image_bgra(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
     use windows::Win32::Foundation::GENERIC_READ;
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
@@ -594,21 +594,26 @@ pub fn decode_qr_file(path: &Path) -> Result<Vec<String>, String> {
         let stride = w * 4;
         let mut bgra = vec![0u8; (stride * h) as usize];
         converter.CopyPixels(std::ptr::null(), stride, &mut bgra).map_err(|e| format!("读取像素失败: {e}"))?;
+        Ok((bgra, w, h))
+    }
+}
 
-        let (w_us, h_us) = (w as usize, h as usize);
-        let mut gray = Vec::with_capacity(w_us * h_us);
-        for px in bgra.chunks_exact(4).take(w_us * h_us) {
-            gray.push(((77 * px[2] as u32 + 150 * px[1] as u32 + 29 * px[0] as u32) >> 8) as u8);
-        }
-        let mut img = rqrr::PreparedImage::prepare_from_greyscale(w_us, h_us, |x, y| gray[y * w_us + x]);
-        let mut results = Vec::new();
-        for grid in img.detect_grids() {
-            if let Ok((_meta, content)) = grid.decode() {
-                if !content.is_empty() {
-                    results.push(content);
-                }
+#[cfg(all(windows, feature = "plugin-shot"))]
+pub fn decode_qr_file(path: &Path) -> Result<Vec<String>, String> {
+    let (bgra, w, h) = load_image_bgra(path)?;
+    let (w_us, h_us) = (w as usize, h as usize);
+    let mut gray = Vec::with_capacity(w_us * h_us);
+    for px in bgra.chunks_exact(4).take(w_us * h_us) {
+        gray.push(((77 * px[2] as u32 + 150 * px[1] as u32 + 29 * px[0] as u32) >> 8) as u8);
+    }
+    let mut img = rqrr::PreparedImage::prepare_from_greyscale(w_us, h_us, |x, y| gray[y * w_us + x]);
+    let mut results = Vec::new();
+    for grid in img.detect_grids() {
+        if let Ok((_meta, content)) = grid.decode() {
+            if !content.is_empty() {
+                results.push(content);
             }
         }
-        Ok(results)
     }
+    Ok(results)
 }

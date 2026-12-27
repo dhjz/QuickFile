@@ -29,6 +29,7 @@ pub struct Config {
     pub auto_refresh: bool,
     pub show_hidden: bool,
     pub system_icons: bool,
+    pub bottom_volume_bar: u32,
     pub notepadpp: String,
     pub bandizip: String,
     pub update_mirror: String,
@@ -64,6 +65,7 @@ impl Default for Config {
             auto_refresh: true,
             show_hidden: true,
             system_icons: true,
+            bottom_volume_bar: 0,
             notepadpp: r"E:\Program Files\Notepad++\notepad++.exe".into(),
             bandizip: r"E:\Program Files (x86)\BindZip\Bandizip.exe".into(),
             update_mirror: "https://x.199311.xyz/".into(),
@@ -132,6 +134,7 @@ impl Config {
              auto_refresh = {}\n\
              show_hidden = {}\n\
              system_icons = {}\n\
+             bottom_volume_bar = {}\n\
              notepadpp = \"{}\"\n\
              bandizip = \"{}\"\n\
              update_mirror = \"{}\"\n",
@@ -155,6 +158,7 @@ impl Config {
             self.auto_refresh,
             self.show_hidden,
             self.system_icons,
+            self.bottom_volume_bar,
             esc(&self.notepadpp),
             esc(&self.bandizip),
             esc(&self.update_mirror),
@@ -217,6 +221,9 @@ pub fn parse(text: &str) -> Config {
             "auto_refresh" => cfg.auto_refresh = flag(&value, cfg.auto_refresh),
             "show_hidden" => cfg.show_hidden = flag(&value, cfg.show_hidden),
             "system_icons" => cfg.system_icons = flag(&value, cfg.system_icons),
+            "bottom_volume_bar" => {
+                cfg.bottom_volume_bar = num(&value, cfg.bottom_volume_bar as f32, 0.0, 200.0).round() as u32;
+            }
             "notepadpp" => cfg.notepadpp = value,
             "bandizip" => cfg.bandizip = value,
             "update_mirror" => cfg.update_mirror = value,
@@ -305,6 +312,7 @@ mod tests {
         assert!(!cfg.icon_single_line_title);
         assert!(!cfg.show_folder_size);
         assert!(cfg.resize_edges && cfg.auto_refresh && cfg.show_hidden);
+        assert_eq!(cfg.bottom_volume_bar, 0);
         assert_eq!(cfg.hotkey_toggle, "alt+q");
         assert_eq!(cfg.update_mirror, "https://x.199311.xyz/");
         assert_eq!(cfg.menu.len(), 2);
@@ -344,12 +352,14 @@ mod tests {
         cfg.z_order = "normal".into();
         cfg.show_folder_size = true;
         cfg.icon_single_line_title = true;
+        cfg.bottom_volume_bar = 16;
         cfg.update_mirror = "".into();
         let reparsed = parse(&cfg.to_toml());
         assert!((reparsed.opacity - 0.85).abs() < 1e-3);
         assert_eq!(reparsed.z_order, "normal");
         assert!(reparsed.show_folder_size);
         assert!(reparsed.icon_single_line_title);
+        assert_eq!(reparsed.bottom_volume_bar, 16);
         assert_eq!(reparsed.update_mirror, "");
         assert_eq!(reparsed.menu.len(), cfg.menu.len());
     }

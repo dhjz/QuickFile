@@ -136,6 +136,23 @@ impl ShotConfig {
     pub fn ocr_enabled(&self) -> bool {
         !self.ocr_api_key_bd.trim().is_empty() && !self.ocr_secret_key_bd.trim().is_empty()
     }
+
+    pub fn to_toml_section(&self) -> String {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        [
+            "[shot]".to_string(),
+            format!("enabled = {}", self.enabled),
+            format!("hotkey = \"{}\"", esc(&self.hotkey)),
+            format!("save_dir = \"{}\"", esc(&self.save_dir)),
+            format!("save_as_dir = \"{}\"", esc(&self.save_as_dir)),
+            format!("save_format = \"{}\"", self.save_format.as_str()),
+            format!("auto_scroll_step = {}", self.auto_scroll_step.clamp(1, 20)),
+            format!("max_height = {}", self.max_height.clamp(2000, 50000)),
+            format!("manual_low_match_limit = {}", self.manual_low_match_limit.clamp(1, 20)),
+            format!("ocr_api_key_bd = \"{}\"", esc(&self.ocr_api_key_bd)),
+            format!("ocr_secret_key_bd = \"{}\"", esc(&self.ocr_secret_key_bd)),
+        ].join("\n")
+    }
 }
 
 fn resolve_dir(raw: &str) -> PathBuf {

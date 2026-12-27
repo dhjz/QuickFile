@@ -88,6 +88,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run
 | 2026-12-25 | `config-plugins.toml` | 修改 | `[shot]`：`hotkey` | 默认截图热键从 `"alt+shift+a"` 调整为 `"alt+shift+s"` |
 | 2026-12-25 | `config-plugins.toml` | 新增 | `[shot]`：`manual_low_match_limit` | 手动滚动连续未对齐容错次数（超过后自动接续新位置），范围 `1-20`，默认 `6` |
 | 2026-12-27 | `config-plugins.toml` | 新增 | `[shot]`：`ocr_api_key_bd`、`ocr_secret_key_bd` | 百度 OCR 凭据，两项均填写才启用截图/长图 OCR 按钮与快捷键 `O`；默认空字符串（不启用） |
+| 2026-12-27 | `config.toml` | 新增 | `bottom_volume_bar` | 屏幕底部音量条触发高度（物理像素），默认 `0`（关闭），范围 `0~200`；光标位于当前显示器底部该高度内时滚轮调节系统音量 |
 
 ## 自己编译
 

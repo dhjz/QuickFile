@@ -2,15 +2,19 @@
 
 #[cfg(all(windows, feature = "plugin-weather"))]
 #[path = "../plugins/weather/mod.rs"]
-mod weather;
+pub mod weather;
 
 #[cfg(all(windows, feature = "plugin-mail"))]
 #[path = "../plugins/mail/mod.rs"]
-mod mail;
+pub mod mail;
 
 #[cfg(all(windows, feature = "plugin-shot"))]
 #[path = "../plugins/shot/mod.rs"]
-mod shot;
+pub mod shot;
+
+#[cfg(all(windows, feature = "plugin-input"))]
+#[path = "../plugins/input/mod.rs"]
+pub mod input;
 
 #[cfg(all(windows, feature = "plugin-shot"))]
 pub use shot::ocr;
@@ -34,6 +38,10 @@ pub fn start_all() -> Vec<PluginEntry> {
     }
     #[cfg(all(windows, feature = "plugin-shot"))]
     if let Some(p) = shot::start() {
+        list.push(p);
+    }
+    #[cfg(all(windows, feature = "plugin-input"))]
+    if let Some(p) = input::start() {
         list.push(p);
     }
     list

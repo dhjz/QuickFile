@@ -8,7 +8,7 @@ places = ["渝北", "万州"]
 latitudes = [29.72365, 30.81601]
 longitudes = [106.62382, 108.37407]
 weather_cache_minutes = 120
-show_clock = true
+show_clock = false
 margin = 16
 card_width = 200
 cache_file = "weather-cache.json"
@@ -67,3 +67,56 @@ manual_low_match_limit = 6
 # 百度 OCR 凭据（两项均填写才启用截图/长图 OCR 按钮与快捷键 O；留空则不启用）
 ocr_api_key_bd = ""
 ocr_secret_key_bd = ""
+
+[input]
+enabled = true
+# 主题：auto / light / dark
+theme = "auto"
+# 全局呼出快捷键（留空则不注册）
+hotkey = "alt+space"
+# 居中面板宽度（逻辑像素）
+width = 650
+# 背景不透明度（0.0-1.0）
+opacity = 0.96
+# 自定义边框颜色（如 "#C6CAD3"，留空跟随主题）
+border_color = ""
+# Arke 索引目录（支持 ~ 与环境变量，留空则仅使用自建 index.bin）
+arke_data_dir = "~\\AppData\\Local\\Arke"
+# 自建索引根目录（留空则自动枚举本地磁盘，仅在无 Arke 目录时使用）
+search_roots = []
+skip_build_dirs = true
+exclude_system_dirs = true
+exclude_dirs = ["AppData\\Local\\Temp", "AppData\\Roaming\\Microsoft\\Windows\\Recent"]
+max_file_results = 100
+max_index_entries = 0
+# 自建索引自动重建周期（小时，0 表示不自动重建）
+index_rebuild_interval_hours = 0
+# 终端与 SSH 设置
+terminal = ""
+default_ssh_user = ""
+putty_path = ""
+# 文件排序：mtime_desc / mtime_asc / size_desc / size_asc
+file_sort = "mtime_desc"
+last_web_engine = ""
+# 唤起默认模式：auto / file / web
+default_mode = "auto"
+# 工具快捷输入字符（单字符 + 空格快速切换模式）
+shortcut_auto = "0"
+shortcut_file = "1"
+shortcut_web = "2"
+shortcut_translate = "3"
+shortcut_base64 = "4"
+shortcut_qr = "5"
+shortcut_calc = ""
+shortcut_ping = ""
+shortcut_ssh = ""
+shortcut_rdp = ""
+shortcut_tcp = ""
+# 翻译可选 API Key（留空则仅启用免 Key 翻译）
+translate_max_chars = 500
+volc_access_key = ""
+volc_secret_key = ""
+baidu_app_id = ""
+baidu_secret_key = ""
+aliyun_access_key_id = ""
+aliyun_access_key_secret = ""

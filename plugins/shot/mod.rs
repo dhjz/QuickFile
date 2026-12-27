@@ -1,7 +1,7 @@
 //! 截图与滚动长截图插件入口。
 
 mod capture;
-mod config;
+pub mod config;
 pub mod ocr;
 mod record;
 mod stitch;

@@ -176,8 +176,8 @@ pub enum PreviewBarAction {
 }
 
 // 逻辑尺寸（实际物理尺寸会乘以显示器 DPI scale）
-pub const TOOLBAR_LOG_W: f32 = 674.0;
-pub const TOOLBAR_OCR_LOG_W: f32 = 728.0;
+pub const TOOLBAR_LOG_W: f32 = 596.0;
+pub const TOOLBAR_OCR_LOG_W: f32 = 644.0;
 pub const TOOLBAR_LOG_H: f32 = 44.0;
 pub const SCROLL_BAR_LOG_W: f32 = 520.0;
 pub const SCROLL_BAR_LOG_H: f32 = 54.0;

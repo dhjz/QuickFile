@@ -90,6 +90,7 @@ pub enum NativeEvent {
     BallRightClick(i32, i32),
     BallMoved(i32, i32),
     BallDrop(Vec<String>),
+    BallDropText(String),
 }
 
 pub struct Native {
@@ -290,6 +291,9 @@ unsafe fn show_tray_menu(hwnd: HWND) {
                 text.push(0);
                 unsafe { AppendMenuW(menu, MF_STRING, 100 + idx, text.as_ptr()); }
             }
+            let mut pset_text: Vec<u16> = "插件设置...".encode_utf16().collect();
+            pset_text.push(0);
+            unsafe { AppendMenuW(menu, MF_STRING, 12, pset_text.as_ptr()); }
         }
     }
     let http_servers = crate::http_server::list();
@@ -341,6 +345,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         9 => Some(TrayClick::OpenProgramDir),
         10 => Some(TrayClick::TurnOffScreen),
         11 => Some(TrayClick::TurnOffScreenAndLock),
+        12 => Some(TrayClick::PluginSettings),
         n if (100..200).contains(&n) => Some(TrayClick::Plugin((n - 100) as usize)),
         250 => Some(TrayClick::StopAllHttpServers),
         n if (200..250).contains(&n) => http_servers.get((n - 200) as usize).map(|s| TrayClick::HttpServer(s.port)),
@@ -364,6 +369,7 @@ impl Drop for Native {
             }
             crate::monitor_desktop::shutdown();
             crate::explorer_up::shutdown();
+            stop_bottom_volume_bar();
             destroy_floating_ball();
             let mut data: NOTIFYICONDATAW = std::mem::zeroed();
             data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -407,6 +413,9 @@ impl Native {
                 }
             }
             watch_show_event();
+            if cfg.bottom_volume_bar > 0 {
+                start_bottom_volume_bar(cfg.bottom_volume_bar);
+            }
             log::info("原生层就绪：托盘 + 全局热键 + 目录监听");
             Some(Self { events, clipboard_rx, tray_hwnd: hwnd })
         }
@@ -643,6 +652,183 @@ pub fn send_media_key(vk: u16) {
             inputs.as_ptr(),
             std::mem::size_of::<INPUT>() as i32,
         );
+    }
+}
+
+/// 累积滚轮 delta（120/格）并发送音量增减媒体键，单次最多 5 格。
+fn adjust_volume_by_wheel(delta: i32) {
+    use std::sync::atomic::AtomicI32;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_VOLUME_DOWN, VK_VOLUME_UP};
+    static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
+    let total = WHEEL_ACCUM.fetch_add(delta, Ordering::Relaxed) + delta;
+    let steps = total / 120;
+    if steps != 0 {
+        WHEEL_ACCUM.fetch_sub(steps * 120, Ordering::Relaxed);
+        let vk = if steps > 0 { VK_VOLUME_UP } else { VK_VOLUME_DOWN };
+        for _ in 0..steps.abs().min(5) {
+            send_media_key(vk);
+        }
+    }
+}
+
+const WM_BOTTOM_VOL_WHEEL: u32 = 0x8000 + 20;
+const BOTTOM_VOL_GAME_EXES: &[&str] = &[
+    "league of legends.exe",
+    "cs2.exe",
+    "dota2.exe",
+    "valorant-win64-shipping.exe",
+    "overwatch.exe",
+    "tslgame.exe",
+    "genshinimpact.exe",
+    "yuanshen.exe",
+];
+static BOTTOM_VOL_HEIGHT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static BOTTOM_VOL_THREAD_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static BOTTOM_VOL_HANDLE: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+fn start_bottom_volume_bar(height: u32) {
+    let mut guard = match BOTTOM_VOL_HANDLE.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    if guard.is_some() {
+        return;
+    }
+    BOTTOM_VOL_HEIGHT.store(height as i32, Ordering::Relaxed);
+    let handle = std::thread::Builder::new()
+        .name("qf-bottom-vol".into())
+        .spawn(|| {
+            use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                DispatchMessageW, GetMessageW, MSG, SetWindowsHookExW, TranslateMessage,
+                UnhookWindowsHookEx, WH_MOUSE_LL,
+            };
+            unsafe {
+                BOTTOM_VOL_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
+                let hmod = GetModuleHandleW(std::ptr::null());
+                let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(bottom_volume_hook_proc), hmod, 0);
+                if hook.is_null() {
+                    BOTTOM_VOL_THREAD_ID.store(0, Ordering::SeqCst);
+                    log::warn("底部音量条：挂载鼠标钩子失败");
+                    return;
+                }
+                log::info(format!(
+                    "底部音量条：已启用（底部 {}px）",
+                    BOTTOM_VOL_HEIGHT.load(Ordering::Relaxed)
+                ));
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    if msg.message == WM_BOTTOM_VOL_WHEEL {
+                        adjust_volume_by_wheel(msg.wParam as i32);
+                        continue;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let _ = UnhookWindowsHookEx(hook);
+                BOTTOM_VOL_THREAD_ID.store(0, Ordering::SeqCst);
+            }
+        })
+        .ok();
+    *guard = handle;
+}
+
+fn stop_bottom_volume_bar() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+    let tid = BOTTOM_VOL_THREAD_ID.load(Ordering::SeqCst);
+    if tid != 0 {
+        unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) };
+    }
+    if let Ok(mut guard) = BOTTOM_VOL_HANDLE.lock() {
+        if let Some(handle) = guard.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+unsafe fn is_bottom_bar_blocked() -> bool {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    unsafe {
+        let mut state = 0;
+        if SHQueryUserNotificationState(&mut state) == S_OK
+            && state == QUNS_RUNNING_D3D_FULL_SCREEN
+        {
+            return true;
+        }
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut pid);
+        if pid == 0 {
+            return false;
+        }
+        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc_handle.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len);
+        let _ = CloseHandle(proc_handle);
+        if ok == 0 || len == 0 {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let exe = path.rsplit('\\').next().unwrap_or(&path).to_ascii_lowercase();
+        BOTTOM_VOL_GAME_EXES.contains(&exe.as_str())
+    }
+}
+
+unsafe extern "system" fn bottom_volume_hook_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, LLMHF_INJECTED, MSLLHOOKSTRUCT, PostThreadMessageW, WM_MOUSEWHEEL,
+    };
+    unsafe {
+        if code >= 0 && wparam as u32 == WM_MOUSEWHEEL {
+            let height = BOTTOM_VOL_HEIGHT.load(Ordering::Relaxed);
+            if height > 0 {
+                let ms = &*(lparam as *const MSLLHOOKSTRUCT);
+                if (ms.flags & LLMHF_INJECTED) == 0 {
+                    let mon = MonitorFromPoint(ms.pt, MONITOR_DEFAULTTONEAREST);
+                    if !mon.is_null() {
+                        let mut mi: MONITORINFO = std::mem::zeroed();
+                        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                        if GetMonitorInfoW(mon, &mut mi) != 0
+                            && ms.pt.y >= mi.rcMonitor.bottom - height
+                            && ms.pt.y < mi.rcMonitor.bottom
+                            && !is_bottom_bar_blocked()
+                        {
+                            let delta = ((ms.mouseData >> 16) as u16) as i16 as i32;
+                            let tid = BOTTOM_VOL_THREAD_ID.load(Ordering::Relaxed);
+                            if tid != 0 {
+                                let _ = PostThreadMessageW(
+                                    tid,
+                                    WM_BOTTOM_VOL_WHEEL,
+                                    delta as isize as usize,
+                                    0,
+                                );
+                            }
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
     }
 }
 
@@ -1621,6 +1807,268 @@ static DS_VTBL: IDropSourceVtbl = IDropSourceVtbl {
     query_continue_drag: ds_query_continue_drag,
     give_feedback: ds_give_feedback,
 };
+
+// ---------------- 悬浮球 OLE 拖入：同时接收文件/文件夹 (CF_HDROP) 与文本 (CF_UNICODETEXT) ----------------
+
+#[repr(C)]
+struct BallDropTarget {
+    vtbl: *const IDropTargetVtbl,
+    refs: std::sync::atomic::AtomicI32,
+    accepted_effect: u32,
+}
+
+#[repr(C)]
+struct IDropTargetVtbl {
+    query_interface: unsafe extern "system" fn(*mut BallDropTarget, *const GUID, *mut *mut core::ffi::c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut BallDropTarget) -> u32,
+    release: unsafe extern "system" fn(*mut BallDropTarget) -> u32,
+    drag_enter: unsafe extern "system" fn(*mut BallDropTarget, *mut core::ffi::c_void, u32, POINT, *mut u32) -> HRESULT,
+    drag_over: unsafe extern "system" fn(*mut BallDropTarget, u32, POINT, *mut u32) -> HRESULT,
+    drag_leave: unsafe extern "system" fn(*mut BallDropTarget) -> HRESULT,
+    drop: unsafe extern "system" fn(*mut BallDropTarget, *mut core::ffi::c_void, u32, POINT, *mut u32) -> HRESULT,
+}
+
+const IID_IDROPTARGET: GUID = GUID::from_u128(0x0000_0122_0000_0000_C000_000000000046);
+
+fn fmt_etc(cf: u16) -> windows_sys::Win32::System::Com::FORMATETC {
+    windows_sys::Win32::System::Com::FORMATETC {
+        cfFormat: cf,
+        ptd: std::ptr::null_mut(),
+        dwAspect: windows_sys::Win32::System::Com::DVASPECT_CONTENT,
+        lindex: -1,
+        tymed: windows_sys::Win32::System::Com::TYMED_HGLOBAL as u32,
+    }
+}
+
+unsafe fn data_obj_query(data_obj: *mut core::ffi::c_void, cf: u16) -> bool {
+    if data_obj.is_null() {
+        return false;
+    }
+    type QueryGetDataFn = unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const windows_sys::Win32::System::Com::FORMATETC,
+    ) -> HRESULT;
+    unsafe {
+        let vtbl = *(data_obj as *const *const *const core::ffi::c_void);
+        let qgd: QueryGetDataFn = std::mem::transmute(*vtbl.add(5));
+        let fe = fmt_etc(cf);
+        qgd(data_obj, &fe) == S_OK
+    }
+}
+
+unsafe fn data_obj_get_hglobal(
+    data_obj: *mut core::ffi::c_void,
+    cf: u16,
+) -> Option<windows_sys::Win32::System::Com::STGMEDIUM> {
+    if data_obj.is_null() {
+        return None;
+    }
+    type GetDataFn = unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const windows_sys::Win32::System::Com::FORMATETC,
+        *mut windows_sys::Win32::System::Com::STGMEDIUM,
+    ) -> HRESULT;
+    unsafe {
+        let vtbl = *(data_obj as *const *const *const core::ffi::c_void);
+        let get_data: GetDataFn = std::mem::transmute(*vtbl.add(3));
+        let fe = fmt_etc(cf);
+        let mut med: windows_sys::Win32::System::Com::STGMEDIUM = std::mem::zeroed();
+        if get_data(data_obj, &fe, &mut med) == S_OK
+            && med.tymed == windows_sys::Win32::System::Com::TYMED_HGLOBAL as u32
+            && !med.u.hGlobal.is_null()
+        {
+            Some(med)
+        } else {
+            if med.tymed != 0 {
+                windows_sys::Win32::System::Ole::ReleaseStgMedium(&mut med);
+            }
+            None
+        }
+    }
+}
+
+unsafe fn read_drop_paths(data_obj: *mut core::ffi::c_void) -> Vec<String> {
+    let mut paths = Vec::new();
+    unsafe {
+        let Some(mut med) = data_obj_get_hglobal(data_obj, CF_HDROP) else {
+            return paths;
+        };
+        let hdrop = med.u.hGlobal as HDROP;
+        let count = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0);
+        for idx in 0..count {
+            let len = DragQueryFileW(hdrop, idx, std::ptr::null_mut(), 0);
+            if len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let got = DragQueryFileW(hdrop, idx, buf.as_mut_ptr(), buf.len() as u32);
+            if got > 0 {
+                paths.push(String::from_utf16_lossy(&buf[..got as usize]));
+            }
+        }
+        windows_sys::Win32::System::Ole::ReleaseStgMedium(&mut med);
+    }
+    paths
+}
+
+unsafe fn read_drop_text(data_obj: *mut core::ffi::c_void) -> Option<String> {
+    use windows_sys::Win32::System::Memory::GlobalSize;
+    unsafe {
+        let mut med = data_obj_get_hglobal(data_obj, CF_UNICODETEXT)?;
+        let h = med.u.hGlobal;
+        let cap = GlobalSize(h) / 2;
+        let ptr = GlobalLock(h) as *const u16;
+        let text = if !ptr.is_null() && cap > 0 {
+            let slice = std::slice::from_raw_parts(ptr, cap);
+            let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let s = String::from_utf16_lossy(&slice[..len]);
+            GlobalUnlock(h);
+            Some(s)
+        } else {
+            if !ptr.is_null() {
+                GlobalUnlock(h);
+            }
+            None
+        };
+        windows_sys::Win32::System::Ole::ReleaseStgMedium(&mut med);
+        text.filter(|s| !s.trim().is_empty())
+    }
+}
+
+unsafe extern "system" fn dt_query_interface(
+    me: *mut BallDropTarget,
+    riid: *const GUID,
+    out: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    unsafe {
+        if riid.is_null() || out.is_null() {
+            return E_POINTER;
+        }
+        let id = *riid;
+        if guid_eq(&id, &IID_IUNKNOWN) || guid_eq(&id, &IID_IDROPTARGET) {
+            dt_add_ref(me);
+            *out = me as *mut core::ffi::c_void;
+            S_OK
+        } else {
+            *out = std::ptr::null_mut();
+            E_NOINTERFACE
+        }
+    }
+}
+
+unsafe extern "system" fn dt_add_ref(me: *mut BallDropTarget) -> u32 {
+    unsafe { ((*me).refs.fetch_add(1, Ordering::Relaxed) + 1) as u32 }
+}
+
+unsafe extern "system" fn dt_release(me: *mut BallDropTarget) -> u32 {
+    unsafe {
+        let prev = (*me).refs.fetch_sub(1, Ordering::Relaxed);
+        if prev <= 1 {
+            drop(Box::from_raw(me));
+            0
+        } else {
+            (prev - 1) as u32
+        }
+    }
+}
+
+unsafe extern "system" fn dt_drag_enter(
+    me: *mut BallDropTarget,
+    data_obj: *mut core::ffi::c_void,
+    _key_state: u32,
+    _pt: POINT,
+    effect: *mut u32,
+) -> HRESULT {
+    use windows_sys::Win32::System::Ole::DROPEFFECT_NONE;
+    unsafe {
+        let ok = data_obj_query(data_obj, CF_HDROP) || data_obj_query(data_obj, CF_UNICODETEXT);
+        let allowed = if effect.is_null() { 0 } else { *effect };
+        let eff = if ok && (allowed == 0 || allowed & DROPEFFECT_COPY != 0) {
+            DROPEFFECT_COPY
+        } else {
+            DROPEFFECT_NONE
+        };
+        (*me).accepted_effect = eff;
+        if !effect.is_null() {
+            *effect = eff;
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn dt_drag_over(
+    me: *mut BallDropTarget,
+    _key_state: u32,
+    _pt: POINT,
+    effect: *mut u32,
+) -> HRESULT {
+    unsafe {
+        if !effect.is_null() {
+            *effect = (*me).accepted_effect;
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn dt_drag_leave(_me: *mut BallDropTarget) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn dt_drop(
+    me: *mut BallDropTarget,
+    data_obj: *mut core::ffi::c_void,
+    _key_state: u32,
+    _pt: POINT,
+    effect: *mut u32,
+) -> HRESULT {
+    use windows_sys::Win32::System::Ole::DROPEFFECT_NONE;
+    unsafe {
+        let mut handled = false;
+        let paths = read_drop_paths(data_obj);
+        if !paths.is_empty() {
+            if let Some(tx) = EVENT_TX.get() {
+                let _ = tx.send(NativeEvent::BallDrop(paths));
+            }
+            wake_app();
+            handled = true;
+        } else if let Some(text) = read_drop_text(data_obj) {
+            if let Some(tx) = EVENT_TX.get() {
+                let _ = tx.send(NativeEvent::BallDropText(text));
+            }
+            wake_app();
+            handled = true;
+        }
+        (*me).accepted_effect = DROPEFFECT_NONE;
+        if !effect.is_null() {
+            *effect = if handled { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+        }
+    }
+    S_OK
+}
+
+static DT_VTBL: IDropTargetVtbl = IDropTargetVtbl {
+    query_interface: dt_query_interface,
+    add_ref: dt_add_ref,
+    release: dt_release,
+    drag_enter: dt_drag_enter,
+    drag_over: dt_drag_over,
+    drag_leave: dt_drag_leave,
+    drop: dt_drop,
+};
+
+unsafe fn register_ball_drop_target(hwnd: HWND) -> HRESULT {
+    unsafe {
+        let _ = OleInitialize(std::ptr::null());
+        let dt = Box::into_raw(Box::new(BallDropTarget {
+            vtbl: &DT_VTBL,
+            refs: std::sync::atomic::AtomicI32::new(1),
+            accepted_effect: 0,
+        }));
+        let hr = windows_sys::Win32::System::Ole::RegisterDragDrop(hwnd, dt as *mut core::ffi::c_void);
+        dt_release(dt);
+        hr
+    }
+}
 
 /// 鼠标是否在本进程某个窗口上；按顶层窗口判断，嵌在窗口里的其他进程子窗口也算。
 fn over_own_window() -> bool {
@@ -2638,19 +3086,8 @@ unsafe extern "system" fn ball_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             return 0;
         }
         WM_MOUSEWHEEL => {
-            use std::sync::atomic::AtomicI32;
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_VOLUME_DOWN, VK_VOLUME_UP};
-            static BALL_WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
             let delta = ((wparam >> 16) as u16) as i16 as i32;
-            let total = BALL_WHEEL_ACCUM.fetch_add(delta, Ordering::Relaxed) + delta;
-            let steps = total / 120;
-            if steps != 0 {
-                BALL_WHEEL_ACCUM.fetch_sub(steps * 120, Ordering::Relaxed);
-                let vk = if steps > 0 { VK_VOLUME_UP } else { VK_VOLUME_DOWN };
-                for _ in 0..steps.abs().min(5) {
-                    send_media_key(vk);
-                }
-            }
+            adjust_volume_by_wheel(delta);
             return 0;
         }
         WM_DROPFILES => {
@@ -2726,8 +3163,10 @@ fn ensure_ball_window() -> HWND {
             std::ptr::null(),
         );
         if !hwnd.is_null() {
-            use windows_sys::Win32::UI::Shell::DragAcceptFiles;
-            DragAcceptFiles(hwnd, 1);
+            if register_ball_drop_target(hwnd) != S_OK {
+                use windows_sys::Win32::UI::Shell::DragAcceptFiles;
+                DragAcceptFiles(hwnd, 1);
+            }
             BALL_HWND.store(hwnd as usize, Ordering::Relaxed);
             install_ball_win_event_hooks();
             SetTimer(hwnd, BALL_TIMER_ID, BALL_TIMER_FALLBACK_MS, None);
@@ -2744,6 +3183,7 @@ unsafe fn destroy_floating_ball() {
             let _ = KillTimer(hwnd, BALL_TIMER_ID);
             let _ = KillTimer(hwnd, BALL_Z_RECHECK_TIMER_ID);
             remove_ball_win_event_hooks();
+            let _ = windows_sys::Win32::System::Ole::RevokeDragDrop(hwnd);
             DestroyWindow(hwnd);
         }
     }

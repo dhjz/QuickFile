@@ -1,6 +1,6 @@
 [package]
 name = "files-cpui"
-version = "1.2.6"
+version = "1.2.7"
 edition = "2024"
 rust-version = "1.89"
 description = "QuickFile · 速览文件：CPUI 纯 CPU 渲染的快捷桌面文件箱，透明置顶、文件夹分组、资源管理器式交互"
@@ -23,7 +23,8 @@ default = []
 plugin-weather = ["dep:windows"]
 plugin-mail = ["dep:windows", "dep:native-tls"]
 plugin-shot = ["dep:windows", "dep:rqrr"]
-plugins = ["plugin-weather", "plugin-mail", "plugin-shot"]
+plugin-input = ["dep:windows", "dep:native-tls", "dep:regex-lite"]
+plugins = ["plugin-weather", "plugin-mail", "plugin-shot", "plugin-input"]
 
 [dependencies]
 cpui = { version = "=0.2.0", features = ["png"] }
@@ -31,6 +32,7 @@ crc32fast = "1"
 flate2 = "1"
 native-tls = { version = "0.2", optional = true }
 qrcode = { version = "0.14", default-features = false }
+regex-lite = { version = "0.1", optional = true }
 rqrr = { version = "0.8", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -80,5 +82,7 @@ windows = { version = "0.62", optional = true, features = [
   "Win32_UI_Controls_Dialogs",
   "Win32_UI_HiDpi",
   "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
   "Win32_UI_WindowsAndMessaging",
 ] }

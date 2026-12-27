@@ -58,6 +58,9 @@ show_hidden = true
 # 是否使用 Windows 资源管理器文件图标（默认开启；关闭则使用内置矢量图标）
 system_icons = true
 
+# 屏幕底部音量条触发高度（物理像素，0 = 关闭，1~200 开启）：光标位于当前显示器底部该高度内时，滚轮调节系统音量
+bottom_volume_bar = 0
+
 # Notepad++ 可执行文件路径（右键文件显示「用 Notepad++ 打开」；留空则不显示）
 notepadpp = "E:\\Program Files\\Notepad++\\notepad++.exe"
 

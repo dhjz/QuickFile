@@ -610,6 +610,54 @@ pub fn base64_decode_utf8(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// URL 百分号编码（RFC 3986 非保留字符保持原样，其余 UTF-8 字节编码为 %XX）。
+pub fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// URL 百分号解码（仅当包含有效 %XX 字节且解码结果发生变化时返回 Some）。
+pub fn url_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    if !bytes.contains(&b'%') {
+        return None;
+    }
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                changed = true;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    if !changed {
+        return None;
+    }
+    String::from_utf8(out).ok().filter(|s| s != input)
+}
+
 /// 生成锐利像素风二维码 RGBA 位图（含 2 模块白边）。
 pub fn qr_rgba(text: &str, target_size: u32) -> Option<(u32, u32, Vec<u8>)> {
     use qrcode::{Color as QrColor, QrCode};

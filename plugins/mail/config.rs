@@ -134,6 +134,51 @@ impl MailConfig {
         Self::parse_toml(&text)
     }
 
+    pub fn to_toml_section(&self) -> String {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let arr = |items: &[String]| {
+            let inner: Vec<String> = items
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("\"{}\"", esc(s)))
+                .collect();
+            format!("[{}]", inner.join(", "))
+        };
+        let mut lines = vec![
+            "[mail]".to_string(),
+            format!("enabled = {}", self.enabled),
+            format!("theme = \"{}\"", esc(&self.theme)),
+            format!("title = \"{}\"", esc(&self.title)),
+            format!("hotkey = \"{}\"", esc(&self.hotkey)),
+            format!("hotkey_auto_wait = {}", self.hotkey_auto_wait),
+            format!("poll_interval_secs = {}", self.poll_interval_secs),
+            format!("wait_interval_secs = {}", self.wait_interval_secs),
+            format!("wait_timeout_secs = {}", self.wait_timeout_secs),
+            format!("auto_copy = {}", self.auto_copy),
+            format!("show_on_code = {}", self.show_on_code),
+            format!("topmost = {}", self.topmost),
+            format!("margin = {}", self.margin),
+            format!("card_width = {}", self.card_width),
+            format!("custom_patterns = {}", arr(&self.custom_patterns)),
+        ];
+        for acc in &self.accounts {
+            lines.push(String::new());
+            lines.push("[[mail.accounts]]".to_string());
+            lines.push(format!("name = \"{}\"", esc(&acc.name)));
+            lines.push(format!("enabled = {}", acc.enabled));
+            lines.push(format!("imap_host = \"{}\"", esc(&acc.imap_host)));
+            lines.push(format!("imap_port = {}", acc.imap_port));
+            lines.push(format!("username = \"{}\"", esc(&acc.username)));
+            lines.push(format!("password = \"{}\"", esc(&acc.password)));
+            lines.push(format!("mailbox = \"{}\"", esc(&acc.mailbox)));
+            lines.push(format!("sender_filter = {}", arr(&acc.sender_filter)));
+            lines.push(format!("subject_filter = {}", arr(&acc.subject_filter)));
+            lines.push(format!("custom_patterns = {}", arr(&acc.custom_patterns)));
+        }
+        lines.join("\n")
+    }
+
     pub fn parse_toml(text: &str) -> Self {
         let mut cfg = Self::default();
         let mut section = Section::None;

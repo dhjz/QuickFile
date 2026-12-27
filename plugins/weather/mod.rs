@@ -1,7 +1,7 @@
 //! 天气插件入口。
 
 mod app;
-mod config;
+pub mod config;
 mod weather;
 mod win;
 
