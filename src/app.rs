@@ -1376,6 +1376,7 @@ impl FilesApp {
                 ui.hide_window();
                 self.settings.window_visible = false;
                 self.persist();
+                trim_memory();
             }
             });
         let age = self.status_at.elapsed();
@@ -5307,6 +5308,7 @@ impl App for FilesApp {
                             app.hide_window(main_window());
                             self.settings.window_visible = false;
                             self.persist();
+                            trim_memory();
                         } else {
                             win::suppress_next_activate();
                             app.show_window(main_window());
@@ -5404,6 +5406,7 @@ impl App for FilesApp {
                                 app.hide_window(main_window());
                                 self.settings.window_visible = false;
                                 self.persist();
+                                trim_memory();
                             } else {
                                 app.show_window(main_window());
                                 app.focus_window(main_window());
@@ -5786,6 +5789,18 @@ impl App for FilesApp {
         }
         self.settings.window_visible = false;
         self.persist();
+        trim_memory();
         true
     }
 }
+
+#[cfg(windows)]
+fn trim_memory() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(windows))]
+fn trim_memory() {}
