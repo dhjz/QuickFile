@@ -32,10 +32,11 @@ mod imp {
         KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VK_CONTROL, VK_MENU, VK_SHIFT, VK_UP,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GA_ROOT, GetAncestor, GetClassNameW,
-        GetForegroundWindow, GetMessageW, GetParent, GetSystemMetrics, HHOOK, LLMHF_INJECTED, MSG,
-        MSLLHOOKSTRUCT, PostThreadMessageW, SM_CXDOUBLECLK, SM_CYDOUBLECLK, SetWindowsHookExW,
-        TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONUP, WM_QUIT, WindowFromPoint,
+        CallNextHookEx, DispatchMessageW, FindWindowExW, GA_ROOT, GetAncestor, GetClassNameW,
+        GetForegroundWindow, GetMessageW, GetParent, GetSystemMetrics, HHOOK, IsWindowVisible,
+        LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SM_CXDOUBLECLK, SM_CYDOUBLECLK,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONUP,
+        WM_QUIT, WindowFromPoint,
     };
     use windows_sys::core::GUID;
 
@@ -54,6 +55,10 @@ mod imp {
     const IID_ISERVICE_PROVIDER: GUID = GUID::from_u128(0x6d5140c1_7436_11ce_8034_00aa006009fa);
     const SID_STOP_LEVEL_BROWSER: GUID = GUID::from_u128(0x4c96be40_915c_11cf_99d3_00aa004ae837);
     const IID_ISHELL_BROWSER: GUID = GUID::from_u128(0x000214e2_0000_0000_c000_000000000046);
+    const IID_IDATA_OBJECT: GUID = GUID::from_u128(0x0000010e_0000_0000_c000_000000000046);
+    const SVGIO_SELECTION: u32 = 1;
+    const SWC_DESKTOP: i32 = 8;
+    const SWFO_NEEDDISPATCH: i32 = 1;
 
     type SetThreadDpiAwarenessContextFn = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
     type WinEventProc = unsafe extern "system" fn(
@@ -140,6 +145,21 @@ mod imp {
         invoke: *const c_void,
         get_count: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32,
         item: unsafe extern "system" fn(*mut c_void, VariantI4, *mut *mut c_void) -> i32,
+        new_enum: *const c_void,
+        register: *const c_void,
+        register_pending: *const c_void,
+        revoke: *const c_void,
+        on_navigate: *const c_void,
+        on_activated: *const c_void,
+        find_window_sw: unsafe extern "system" fn(
+            *mut c_void,
+            *const VariantI4,
+            *const VariantI4,
+            i32,
+            *mut i32,
+            i32,
+            *mut *mut c_void,
+        ) -> i32,
     }
 
     #[repr(C)]
@@ -209,6 +229,23 @@ mod imp {
     struct IShellViewVtbl {
         base: IUnknownVtbl,
         get_window: unsafe extern "system" fn(*mut c_void, *mut HWND) -> i32,
+        context_sensitive_help: *const c_void,
+        translate_accelerator: *const c_void,
+        enable_modeless: *const c_void,
+        ui_activate: *const c_void,
+        refresh: *const c_void,
+        create_view_window: *const c_void,
+        destroy_view_window: *const c_void,
+        get_current_info: *const c_void,
+        add_property_sheet_pages: *const c_void,
+        save_view_state: *const c_void,
+        select_item: *const c_void,
+        get_item_object: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> i32,
     }
 
     #[derive(Clone, Copy)]
@@ -744,6 +781,161 @@ mod imp {
         }
     }
 
+    /// 判断窗口是否为资源管理器或桌面。
+    pub fn is_explorer_or_desktop(hwnd: HWND) -> bool {
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len <= 0 {
+            return false;
+        }
+        let cls = String::from_utf16_lossy(&buf[..len as usize]);
+        matches!(cls.as_str(), "CabinetWClass" | "ExploreWClass" | "Progman" | "WorkerW")
+    }
+
+    fn find_active_def_view(fg: HWND) -> HWND {
+        let tab_cls: Vec<u16> = "ShellTabWindowClass\0".encode_utf16().collect();
+        let def_cls: Vec<u16> = "SHELLDLL_DefView\0".encode_utf16().collect();
+        unsafe {
+            let mut tab = FindWindowExW(fg, std::ptr::null_mut(), tab_cls.as_ptr(), std::ptr::null());
+            while !tab.is_null() {
+                if IsWindowVisible(tab) != 0 {
+                    let dv = FindWindowExW(tab, std::ptr::null_mut(), def_cls.as_ptr(), std::ptr::null());
+                    if !dv.is_null() {
+                        return dv;
+                    }
+                }
+                tab = FindWindowExW(fg, tab, tab_cls.as_ptr(), std::ptr::null());
+            }
+            FindWindowExW(fg, std::ptr::null_mut(), def_cls.as_ptr(), std::ptr::null())
+        }
+    }
+
+    unsafe fn read_selection_from_disp(disp: *mut c_void, match_view: Option<HWND>) -> Option<Vec<String>> {
+        let unk_vtbl = unsafe { &*(*(disp as *const *const IUnknownVtbl)) };
+        let mut sp: *mut c_void = std::ptr::null_mut();
+        if unsafe { (unk_vtbl.query_interface)(disp, &IID_ISERVICE_PROVIDER, &mut sp) } < 0 || sp.is_null() {
+            return None;
+        }
+        let sp_vtbl = unsafe { &*(*(sp as *const *const IServiceProviderVtbl)) };
+        let mut sb: *mut c_void = std::ptr::null_mut();
+        let hr_sb = unsafe { (sp_vtbl.query_service)(sp, &SID_STOP_LEVEL_BROWSER, &IID_ISHELL_BROWSER, &mut sb) };
+        unsafe { release_com(sp) };
+        if hr_sb < 0 || sb.is_null() {
+            return None;
+        }
+        let sb_vtbl = unsafe { &*(*(sb as *const *const IShellBrowserVtbl)) };
+        let mut sv: *mut c_void = std::ptr::null_mut();
+        let hr_sv = unsafe { (sb_vtbl.query_active_shell_view)(sb, &mut sv) };
+        unsafe { release_com(sb) };
+        if hr_sv < 0 || sv.is_null() {
+            return None;
+        }
+        let sv_vtbl = unsafe { &*(*(sv as *const *const IShellViewVtbl)) };
+        if let Some(target_view) = match_view {
+            let mut view_hwnd: HWND = std::ptr::null_mut();
+            let hr_hwnd = unsafe { (sv_vtbl.get_window)(sv, &mut view_hwnd) };
+            if hr_hwnd < 0 || view_hwnd != target_view {
+                unsafe { release_com(sv) };
+                return None;
+            }
+        }
+        let mut data_obj: *mut c_void = std::ptr::null_mut();
+        let hr_obj = unsafe { (sv_vtbl.get_item_object)(sv, SVGIO_SELECTION, &IID_IDATA_OBJECT, &mut data_obj) };
+        unsafe { release_com(sv) };
+        if hr_obj < 0 || data_obj.is_null() {
+            return Some(Vec::new());
+        }
+        let paths = unsafe { crate::win::read_drop_paths(data_obj) };
+        unsafe { release_com(data_obj) };
+        Some(paths)
+    }
+
+    /// 静默读取当前资源管理器标签页或桌面选中的文件路径列表（不触碰剪贴板）。
+    pub fn foreground_selected_files(fg: HWND) -> Vec<String> {
+        if fg.is_null() {
+            return Vec::new();
+        }
+        let mut buf = [0u16; 64];
+        let len = unsafe { GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32) };
+        if len <= 0 {
+            return Vec::new();
+        }
+        let cls = String::from_utf16_lossy(&buf[..len as usize]);
+        let is_desktop = matches!(cls.as_str(), "Progman" | "WorkerW");
+        let is_explorer = matches!(cls.as_str(), "CabinetWClass" | "ExploreWClass");
+        if !is_desktop && !is_explorer {
+            return Vec::new();
+        }
+
+        let hr_init = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        let mut out = Vec::new();
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            CoCreateInstance(
+                &CLSID_SHELL_WINDOWS,
+                std::ptr::null_mut(),
+                CLSCTX_ALL,
+                &IID_ISHELL_WINDOWS,
+                &mut sw,
+            )
+        };
+        if hr >= 0 && !sw.is_null() {
+            let sw_vtbl = unsafe { &*(*(sw as *const *const IShellWindowsVtbl)) };
+            if is_desktop {
+                let loc = VariantI4 { vt: VT_I4, r1: 0, r2: 0, r3: 0, l_val: 0, pad: [0; 12] };
+                let empty = VariantI4 { vt: 0, r1: 0, r2: 0, r3: 0, l_val: 0, pad: [0; 12] };
+                let mut desk_hwnd: i32 = 0;
+                let mut disp: *mut c_void = std::ptr::null_mut();
+                if unsafe {
+                    (sw_vtbl.find_window_sw)(
+                        sw,
+                        &loc,
+                        &empty,
+                        SWC_DESKTOP,
+                        &mut desk_hwnd,
+                        SWFO_NEEDDISPATCH,
+                        &mut disp,
+                    )
+                } >= 0
+                    && !disp.is_null()
+                {
+                    if let Some(paths) = unsafe { read_selection_from_disp(disp, None) } {
+                        out = paths;
+                    }
+                    unsafe { release_com(disp) };
+                }
+            } else {
+                let def_view = find_active_def_view(fg);
+                if !def_view.is_null() {
+                    let mut count: i32 = 0;
+                    if unsafe { (sw_vtbl.get_count)(sw, &mut count) } >= 0 && count > 0 {
+                        for idx in 0..count {
+                            let var = VariantI4 { vt: VT_I4, r1: 0, r2: 0, r3: 0, l_val: idx, pad: [0; 12] };
+                            let mut disp: *mut c_void = std::ptr::null_mut();
+                            if unsafe { (sw_vtbl.item)(sw, var, &mut disp) } < 0 || disp.is_null() {
+                                continue;
+                            }
+                            let matched = unsafe { read_selection_from_disp(disp, Some(def_view)) };
+                            unsafe { release_com(disp) };
+                            if let Some(paths) = matched {
+                                out = paths;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            unsafe { release_com(sw) };
+        }
+        if hr_init == 0 || hr_init == 1 {
+            unsafe { CoUninitialize() };
+        }
+        out
+    }
+
     fn ensure_per_monitor_dpi_aware() {
         let Ok(user32) = load_dll("user32.dll\0") else { return };
         let proc = unsafe { GetProcAddress(user32, b"SetThreadDpiAwarenessContext\0".as_ptr()) };
@@ -795,7 +987,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{set_enabled, set_logger, shutdown};
+pub use imp::{foreground_selected_files, is_explorer_or_desktop, set_enabled, set_logger, shutdown};
 
 #[cfg(not(windows))]
 pub fn set_logger(_logger: fn(&str)) {}

@@ -291,9 +291,16 @@ enum UpdateStage {
     Error(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BallMenuSource {
+    Drop,
+    Selection,
+    Clipboard,
+}
+
 enum BallToolView {
-    Menu { paths: Vec<String>, ocr_enabled: bool },
-    TextMenu { text: String },
+    Menu { paths: Vec<String>, ocr_enabled: bool, source: BallMenuSource },
+    TextMenu { text: String, source: BallMenuSource },
     TextResult { title: &'static str, text: String },
     Color(crate::clipboard::ColorValue, cpui::Bitmap),
     Qr { bmp: cpui::Bitmap, w: u32, h: u32, rgba: Vec<u8> },
@@ -450,6 +457,7 @@ pub struct FilesApp {
     ball_tool_view: Option<BallToolView>,
     ball_tool_notice: Option<(String, Instant)>,
     ball_tool_hover: Option<usize>,
+    ball_tool_last_pointer: Option<(f32, f32)>,
     ball_hash_rx: Option<std::sync::mpsc::Receiver<(Result<String, String>, Result<String, String>)>>,
     #[cfg(all(windows, feature = "plugin-input"))]
     ball_translate_rx: Option<std::sync::mpsc::Receiver<(String, String)>>,
@@ -589,6 +597,7 @@ impl FilesApp {
             ball_tool_view: None,
             ball_tool_notice: None,
             ball_tool_hover: None,
+            ball_tool_last_pointer: None,
             ball_hash_rx: None,
             #[cfg(all(windows, feature = "plugin-input"))]
             ball_translate_rx: None,
@@ -2987,6 +2996,18 @@ impl FilesApp {
                         }
                     }
                 });
+                ui.field("选区菜单热键").children(|ui| {
+                    if ui.text_input(&mut self.settings.selection_hotkey).w(120).changed() {
+                        let trimmed = self.settings.selection_hotkey.trim().to_string();
+                        if trimmed.is_empty() || parse_hotkey(&trimmed).is_some() {
+                            self.persist();
+                            #[cfg(windows)]
+                            if let Some(native) = &self.native {
+                                native.update_selection_hotkey(&trimmed);
+                            }
+                        }
+                    }
+                });
                 #[cfg(windows)]
                 ui.field("单屏返回桌面").children(|ui| {
                     ui.column().gap(4).children(|ui| {
@@ -3073,10 +3094,15 @@ impl FilesApp {
                 });
             });
             ui.text(format!(
-                "当前快捷键：{}（主窗口） / {}（快捷窗口） / {}（剪贴板）",
+                "当前快捷键：{}（主窗口） / {}（快捷窗口） / {}（剪贴板） / {}（选区菜单）",
                 hint(&self.cfg.hotkey_toggle),
                 hint(&self.settings.quick_window_hotkey),
-                hint(&self.settings.clipboard_hotkey)
+                hint(&self.settings.clipboard_hotkey),
+                if self.settings.selection_hotkey.trim().is_empty() {
+                    "已禁用".to_string()
+                } else {
+                    hint(&self.settings.selection_hotkey)
+                }
             )).muted();
             ui.text("配置：config.toml；运行数据：data\\config.json").muted();
         });
@@ -4089,11 +4115,12 @@ impl FilesApp {
         self.ball_tool_open = true;
         self.ball_tool_opened_at = Instant::now();
         self.ball_tool_was_focused = false;
-        self.ball_tool_hover = None;
+        self.ball_tool_hover = Some(0);
+        self.ball_tool_last_pointer = None;
         self.ball_tool_notice = None;
     }
 
-    fn open_ball_drop_menu(&mut self, app: &mut AppControl, paths: Vec<String>) {
+    fn open_ball_drop_menu(&mut self, app: &mut AppControl, paths: Vec<String>, source: BallMenuSource) {
         let single_file = paths.len() == 1 && std::path::Path::new(&paths[0]).is_file();
         let single_exe = single_file && crate::ball_tools::is_exe_path(std::path::Path::new(&paths[0]));
         #[cfg(all(windows, feature = "plugin-shot"))]
@@ -4105,18 +4132,18 @@ impl FilesApp {
         #[cfg(not(all(windows, feature = "plugin-shot")))]
         let ocr_enabled = false;
 
-        let rows = 1 // HTTP 静态服务
+        let rows = 2 // 开启 HTTP 静态服务、复制完整路径
             + usize::from(paths.len() == 1) // 查询占用进程
             + usize::from(single_file) // MD5 / SHA-256
             + usize::from(single_exe) // 查询程序端口
             + usize::from(single_img) // 识别二维码
             + usize::from(ocr_enabled); // OCR 识别文字
-        let h = 44.0 + rows.max(1) as f32 * 30.0 + 12.0;
-        self.ball_tool_view = Some(BallToolView::Menu { paths, ocr_enabled });
-        self.show_ball_tool_window(app, 250.0, h, false);
+        let h = 52.0 + rows.max(1) as f32 * 34.0;
+        self.ball_tool_view = Some(BallToolView::Menu { paths, ocr_enabled, source });
+        self.show_ball_tool_window(app, 215.0, h, false);
     }
 
-    fn open_ball_text_menu(&mut self, app: &mut AppControl, text: String) {
+    fn open_ball_text_menu(&mut self, app: &mut AppControl, text: String, source: BallMenuSource) {
         let has_color = crate::clipboard::parse_color(&text).is_some();
         let has_ts = crate::clipboard::parse_timestamp_local(&text).is_some();
         let has_b64_dec = !has_color && !has_ts && text.len() <= 16_384
@@ -4132,10 +4159,10 @@ impl FilesApp {
             + usize::from(has_ts)
             + usize::from(has_b64_dec)
             + usize::from(has_url_dec)
-            + 4; // Base64 编码、URL 编码、生成二维码、字符统计
-        let h = 44.0 + rows.max(1) as f32 * 30.0 + 26.0;
-        self.ball_tool_view = Some(BallToolView::TextMenu { text });
-        self.show_ball_tool_window(app, 270.0, h, false);
+            + 6; // GitHub 搜索、百度搜索、Base64 编码、URL 编码、生成二维码、字符统计
+        let h = 52.0 + rows.max(1) as f32 * 34.0;
+        self.ball_tool_view = Some(BallToolView::TextMenu { text, source });
+        self.show_ball_tool_window(app, 235.0, h, false);
     }
 
     fn open_http_server_window(&mut self, app: &mut AppControl, port: u16) {
@@ -4218,9 +4245,22 @@ impl FilesApp {
             Notice(String),
         }
 
+        // 仅在鼠标真实移动时才切换悬停选中项，避免静止鼠标覆盖键盘上下键导航。
+        let cur_pointer = ui.input().pointer;
+        let pointer_moved = matches!(
+            (self.ball_tool_last_pointer, cur_pointer),
+            (Some(prev), Some(cur)) if (prev.0 - cur.0).abs() > 3.0 || (prev.1 - cur.1).abs() > 3.0
+        );
+        if cur_pointer.is_some() && (self.ball_tool_last_pointer.is_none() || pointer_moved) {
+            self.ball_tool_last_pointer = cur_pointer;
+        }
+        let move_down = auto_hide_on_blur && ui.take_key(Key::Down);
+        let move_up = auto_hide_on_blur && ui.take_key(Key::Up);
+        let enter_pressed = auto_hide_on_blur && ui.take_key(Key::Enter);
+
         let mut action: Option<Action> = None;
-        let mut next_hover: Option<usize> = None;
         let cur_hover = self.ball_tool_hover;
+        let mut next_hover: Option<usize> = cur_hover;
         let cur_notice = self.ball_tool_notice.as_ref().map(|(m, _)| m.clone());
         let Some(view) = self.ball_tool_view.as_ref() else {
             ui.hide_window();
@@ -4239,17 +4279,35 @@ impl FilesApp {
         )
         .children(|ui| {
             match view {
-                BallToolView::Menu { paths, ocr_enabled } => {
+                BallToolView::Menu { paths, ocr_enabled, source } => {
                     let first = paths.first().map(String::as_str).unwrap_or("");
                     let first_path = PathBuf::from(first);
                     let display_name = first_path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| first.to_string());
-                    let header = if paths.len() > 1 {
-                        format!("已拖入 {} 项 · {}", paths.len(), display_name)
-                    } else {
-                        display_name
+                    let header = match source {
+                        BallMenuSource::Drop => {
+                            if paths.len() > 1 {
+                                format!("已拖入 {} 项 · {}", paths.len(), display_name)
+                            } else {
+                                display_name
+                            }
+                        }
+                        BallMenuSource::Selection => {
+                            if paths.len() > 1 {
+                                format!("已选 {} 项 · {}", paths.len(), display_name)
+                            } else {
+                                format!("选区 · {display_name}")
+                            }
+                        }
+                        BallMenuSource::Clipboard => {
+                            if paths.len() > 1 {
+                                format!("剪贴板 {} 项 · {}", paths.len(), display_name)
+                            } else {
+                                format!("剪贴板 · {display_name}")
+                            }
+                        }
                     };
                     ui.row().w_fill().items_center().px(4).children(|ui| {
                         ui.text(&header).text_size(12.0).muted().line_clamp(1).w_fill();
@@ -4269,11 +4327,26 @@ impl FilesApp {
                     #[cfg(not(all(windows, feature = "plugin-shot")))]
                     let is_img = false;
 
+                    #[cfg(all(windows, feature = "plugin-shot"))]
+                    let shot_rows = usize::from(is_img) + usize::from(is_img && *ocr_enabled);
+                    #[cfg(not(all(windows, feature = "plugin-shot")))]
+                    let shot_rows = 0;
+                    let total_rows = (usize::from(is_single) + usize::from(is_exe) + usize::from(is_file) + shot_rows + 2).max(1);
+                    let mut active_idx = cur_hover.unwrap_or(0).min(total_rows - 1);
+                    if move_down {
+                        active_idx = (active_idx + 1) % total_rows;
+                    }
+                    if move_up {
+                        active_idx = if active_idx == 0 { total_rows - 1 } else { active_idx - 1 };
+                    }
+                    next_hover = Some(active_idx);
+
                     let mut idx = 0usize;
-                    let mut menu_row = |ui: &mut Ui<'_>, ico: IconName, label: &str| -> bool {
+                    let mut menu_row = |ui: &mut Ui<'_>, key_ch: char, ico: IconName, label: &str| -> bool {
                         let id = idx;
                         idx += 1;
-                        let hovered = cur_hover == Some(id);
+                        let highlighted = active_idx == id;
+                        let key_text = key_ch.to_string();
                         let (_, resp) = ui.container(
                             cpui::Style::row()
                                 .w_fill()
@@ -4282,44 +4355,61 @@ impl FilesApp {
                                 .gap(7)
                                 .items_center()
                                 .rounded(4)
-                                .when(hovered, |s| s.bg(hover_bg)),
+                                .when(highlighted, |s| s.bg(hover_bg)),
                         )
                         .children_with_response(|ui| {
+                            ui.container(cpui::Style::row().w(Sizing::Fixed(12.0)).justify_center().items_center()).children(|ui| {
+                                if !key_text.is_empty() {
+                                    ui.text(&key_text).text_size(11.5).muted();
+                                }
+                            });
                             ui.icon(ico).size(14).text_color(accent);
-                            ui.text(label).text_size(12.5);
+                            ui.text(label).text_size(12.5).line_clamp(1);
                         });
-                        if resp.hovered() {
+                        if pointer_moved && resp.hovered() {
                             next_hover = Some(id);
                         }
                         resp.clicked()
+                            || (enter_pressed && active_idx == id)
+                            || ui.shortcut_pressed(Shortcut::new(key_ch))
                     };
 
-                    if is_single && menu_row(ui, IconName::Info, "查询占用进程") {
+                    if is_single && menu_row(ui, 'b', IconName::Info, "查询占用进程") {
                         action = Some(Action::RunLockers(first_path.clone()));
                     }
-                    if is_exe && menu_row(ui, IconName::Terminal, "查询程序端口") {
+                    if is_exe && menu_row(ui, 'c', IconName::Terminal, "查询程序端口") {
                         action = Some(Action::RunPorts(first_path.clone()));
                     }
-                    if is_file && menu_row(ui, IconName::FileCode, "计算 MD5 / SHA-256") {
+                    if is_file && menu_row(ui, 'd', IconName::FileCode, "计算 MD5 / SHA-256") {
                         action = Some(Action::RunHashes(first_path.clone()));
                     }
                     #[cfg(all(windows, feature = "plugin-shot"))]
-                    if is_img && menu_row(ui, IconName::Camera, "识别二维码内容") {
+                    if is_img && menu_row(ui, 'e', IconName::Camera, "识别二维码内容") {
                         action = Some(Action::RunQrDecode(first_path.clone()));
                     }
                     #[cfg(all(windows, feature = "plugin-shot"))]
-                    if is_img && *ocr_enabled && menu_row(ui, IconName::FileText, "OCR 识别文字") {
+                    if is_img && *ocr_enabled && menu_row(ui, 'f', IconName::FileText, "OCR 识别文字") {
                         action = Some(Action::RunOcr(first_path.clone()));
                     }
                     let _ = (is_img, ocr_enabled);
-                    if menu_row(ui, IconName::ExternalLink, "开启 HTTP 静态服务") {
+                    if menu_row(ui, 'g', IconName::ExternalLink, "开启 HTTP 静态服务") {
                         action = Some(Action::StartHttp(first_path.clone()));
                     }
+                    if menu_row(ui, 'h', IconName::Copy, "复制完整路径") {
+                        #[cfg(windows)]
+                        win::set_clipboard_text(&paths.join("\n"));
+                        action = Some(Action::Close);
+                    }
                 }
-                BallToolView::TextMenu { text } => {
+                BallToolView::TextMenu { text, source } => {
                     let preview = crate::clipboard::preview_text(text);
+                    let header = match source {
+                        BallMenuSource::Drop => preview,
+                        BallMenuSource::Selection => format!("选区 · {preview}"),
+                        BallMenuSource::Clipboard => format!("剪贴板 · {preview}"),
+                    };
                     ui.row().w_fill().items_center().px(4).children(|ui| {
-                        ui.text(&preview).text_size(12.0).muted().line_clamp(1).w_fill();
+                        ui.text(&header).text_size(12.0).muted().line_clamp(1).w_fill();
                         if ui.button("").icon(IconName::Close).icon_only().small()
                             .tooltip("关闭 (Esc)").clicked()
                         {
@@ -4335,16 +4425,38 @@ impl FilesApp {
                     } else {
                         None
                     };
+                    let url_dec = crate::clipboard::url_decode(text);
                     let total_chars = text.chars().count();
                     let non_ws = text.chars().filter(|c| !c.is_whitespace()).count();
                     let lines = text.lines().count().max(1);
                     let bytes = text.len();
 
+                    #[cfg(all(windows, feature = "plugin-input"))]
+                    let has_translate = 1usize;
+                    #[cfg(not(all(windows, feature = "plugin-input")))]
+                    let has_translate = 0usize;
+                    let total_rows = (has_translate
+                        + usize::from(color_val.is_some())
+                        + usize::from(ts_val.is_some())
+                        + usize::from(b64_dec.is_some())
+                        + usize::from(url_dec.is_some())
+                        + 6)
+                        .max(1);
+                    let mut active_idx = cur_hover.unwrap_or(0).min(total_rows - 1);
+                    if move_down {
+                        active_idx = (active_idx + 1) % total_rows;
+                    }
+                    if move_up {
+                        active_idx = if active_idx == 0 { total_rows - 1 } else { active_idx - 1 };
+                    }
+                    next_hover = Some(active_idx);
+
                     let mut idx = 0usize;
-                    let mut menu_row = |ui: &mut Ui<'_>, ico: IconName, label: &str| -> bool {
+                    let mut menu_row = |ui: &mut Ui<'_>, key_ch: Option<char>, ico: IconName, label: &str| -> bool {
                         let id = idx;
                         idx += 1;
-                        let hovered = cur_hover == Some(id);
+                        let highlighted = active_idx == id;
+                        let key_text = key_ch.map(|c| c.to_string()).unwrap_or_default();
                         let (_, resp) = ui.container(
                             cpui::Style::row()
                                 .w_fill()
@@ -4353,56 +4465,79 @@ impl FilesApp {
                                 .gap(7)
                                 .items_center()
                                 .rounded(4)
-                                .when(hovered, |s| s.bg(hover_bg)),
+                                .when(highlighted, |s| s.bg(hover_bg)),
                         )
                         .children_with_response(|ui| {
+                            ui.container(cpui::Style::row().w(Sizing::Fixed(12.0)).justify_center().items_center()).children(|ui| {
+                                if !key_text.is_empty() {
+                                    ui.text(&key_text).text_size(11.5).muted();
+                                }
+                            });
                             ui.icon(ico).size(14).text_color(accent);
                             ui.text(label).text_size(12.5).line_clamp(1);
                         });
-                        if resp.hovered() {
+                        if pointer_moved && resp.hovered() {
                             next_hover = Some(id);
                         }
                         resp.clicked()
+                            || (enter_pressed && active_idx == id)
+                            || key_ch.is_some_and(|c| ui.shortcut_pressed(Shortcut::new(c)))
                     };
 
+                    if menu_row(ui, Some('1'), IconName::Search, "百度搜索") {
+                        #[cfg(windows)]
+                        win::shell_open(&format!(
+                            "https://www.baidu.com/s?wd={}",
+                            crate::clipboard::url_encode(text.trim())
+                        ));
+                        action = Some(Action::Close);
+                    }
+                    if menu_row(ui, Some('2'), IconName::Search, "GitHub 搜索") {
+                        #[cfg(windows)]
+                        win::shell_open(&format!(
+                            "https://github.com/search?q={}",
+                            crate::clipboard::url_encode(text.trim())
+                        ));
+                        action = Some(Action::Close);
+                    }
                     #[cfg(all(windows, feature = "plugin-input"))]
-                    if menu_row(ui, IconName::ExternalLink, "翻译文本") {
+                    if menu_row(ui, Some('3'), IconName::ExternalLink, "翻译文本") {
                         action = Some(Action::RunTranslate(text.clone()));
                     }
                     if let Some(cv) = color_val {
-                        if menu_row(ui, IconName::Info, &format!("颜色预览 · {}", cv.hex())) {
+                        if menu_row(ui, Some('4'), IconName::Info, &format!("颜色预览 · {}", cv.hex())) {
                             action = Some(Action::ShowColor(cv));
                         }
                     }
                     if let Some(ts) = ts_val {
-                        if menu_row(ui, IconName::Info, &format!("时间戳 · {ts}")) {
+                        if menu_row(ui, Some('5'), IconName::Info, &format!("时间戳 · {ts}")) {
                             #[cfg(windows)]
                             win::set_clipboard_text(&ts);
                             action = Some(Action::Notice(format!("已复制时间戳 {ts}")));
                         }
                     }
                     if let Some(dec) = b64_dec {
-                        if menu_row(ui, IconName::FileCode, "Base64 解码") {
+                        if menu_row(ui, Some('6'), IconName::FileCode, "Base64 解码") {
                             action = Some(Action::ShowTextResult { title: "Base64 解码", text: dec });
                         }
                     }
-                    if menu_row(ui, IconName::FileCode, "Base64 编码") {
+                    if menu_row(ui, Some('7'), IconName::FileCode, "Base64 编码") {
                         let enc = crate::clipboard::base64_encode(text.as_bytes());
                         action = Some(Action::ShowTextResult { title: "Base64 编码", text: enc });
                     }
-                    if let Some(dec) = crate::clipboard::url_decode(text) {
-                        if menu_row(ui, IconName::FileCode, "URL 解码") {
+                    if let Some(dec) = url_dec {
+                        if menu_row(ui, Some('8'), IconName::FileCode, "URL 解码") {
                             action = Some(Action::ShowTextResult { title: "URL 解码", text: dec });
                         }
                     }
-                    if menu_row(ui, IconName::FileCode, "URL 编码") {
+                    if menu_row(ui, Some('9'), IconName::FileCode, "URL 编码") {
                         let enc = crate::clipboard::url_encode(text);
                         action = Some(Action::ShowTextResult { title: "URL 编码", text: enc });
                     }
-                    if menu_row(ui, IconName::Camera, "生成二维码") {
+                    if menu_row(ui, Some('a'), IconName::Camera, "生成二维码") {
                         action = Some(Action::ShowQr(text.clone()));
                     }
-                    if menu_row(ui, IconName::FileText, &format!("字符统计 · {total_chars} 字符")) {
+                    if menu_row(ui, None, IconName::FileText, &format!("字符统计 · 总: {total_chars}, 非空白: {non_ws}")) {
                         action = Some(Action::Notice(format!(
                             "共 {total_chars} 字符（非空白 {non_ws}）· {bytes} 字节 · {lines} 行"
                         )));
@@ -4777,7 +4912,14 @@ impl FilesApp {
                     self.ball_tool_open = false;
                 }
                 Action::Notice(msg) => {
+                    let was_none = self.ball_tool_notice.is_none();
                     self.ball_tool_notice = Some((msg, Instant::now()));
+                    #[cfg(windows)]
+                    if was_none && matches!(self.ball_tool_view, Some(BallToolView::TextMenu { .. })) {
+                        let (w, h) = ui.window_size();
+                        let (x, y, nh) = Self::clamp_tool_pos(w, h + 22.0, false);
+                        let _ = win::show_quick_window(BALL_TOOL_TITLE, x, y, w, nh);
+                    }
                 }
                 #[cfg(all(windows, feature = "plugin-input"))]
                 Action::RunTranslate(text) => {
@@ -5178,11 +5320,55 @@ impl App for FilesApp {
                         self.persist();
                     }
                     NativeEvent::BallDrop(paths) => {
-                        self.open_ball_drop_menu(app, paths);
+                        self.open_ball_drop_menu(app, paths, BallMenuSource::Drop);
                     }
                     NativeEvent::BallDropText(text) => {
-                        self.open_ball_text_menu(app, text);
+                        self.open_ball_text_menu(app, text, BallMenuSource::Drop);
                     }
+                    NativeEvent::Selection(payload) => match payload {
+                        win::SelectionPayload::SelfWindow => {
+                            let paths = if self.staging_active {
+                                self.staging_selected_paths()
+                            } else {
+                                self.selected_paths(self.active_folder)
+                            };
+                            if !paths.is_empty() {
+                                self.open_ball_drop_menu(app, paths, BallMenuSource::Selection);
+                            } else if let Some(fallback) = win::read_clipboard_payload() {
+                                match fallback {
+                                    win::SelectionPayload::Files { paths, from_clipboard } => {
+                                        self.open_ball_drop_menu(
+                                            app,
+                                            paths,
+                                            if from_clipboard { BallMenuSource::Clipboard } else { BallMenuSource::Selection },
+                                        );
+                                    }
+                                    win::SelectionPayload::Text { text, from_clipboard } => {
+                                        self.open_ball_text_menu(
+                                            app,
+                                            text,
+                                            if from_clipboard { BallMenuSource::Clipboard } else { BallMenuSource::Selection },
+                                        );
+                                    }
+                                    win::SelectionPayload::SelfWindow => {}
+                                }
+                            }
+                        }
+                        win::SelectionPayload::Files { paths, from_clipboard } => {
+                            self.open_ball_drop_menu(
+                                app,
+                                paths,
+                                if from_clipboard { BallMenuSource::Clipboard } else { BallMenuSource::Selection },
+                            );
+                        }
+                        win::SelectionPayload::Text { text, from_clipboard } => {
+                            self.open_ball_text_menu(
+                                app,
+                                text,
+                                if from_clipboard { BallMenuSource::Clipboard } else { BallMenuSource::Selection },
+                            );
+                        }
+                    },
                     NativeEvent::Relaunch => {
                         // 恢复到上次显示状态：隐藏则显示，已显示则前移；relaunch=show 时强制显示。
                         if !app.is_window_visible(main_window()) {
@@ -5396,6 +5582,7 @@ impl App for FilesApp {
                     ""
                 };
                 native.update_monitor_desktop_hotkey(active_spec);
+                native.update_selection_hotkey(&self.settings.selection_hotkey);
             }
         }
         #[cfg(windows)]

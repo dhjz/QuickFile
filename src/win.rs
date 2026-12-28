@@ -26,8 +26,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_MOVE, OleInitialize};
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
-    RemoveClipboardFormatListener, SetClipboardData,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
@@ -79,10 +79,18 @@ const FILE_NOTIFY_CHANGE_ALL: FILE_NOTIFY_CHANGE = FILE_NOTIFY_CHANGE_FILE_NAME
 use crate::app::TrayClick;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionPayload {
+    SelfWindow,
+    Files { paths: Vec<String>, from_clipboard: bool },
+    Text { text: String, from_clipboard: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeEvent {
     Toggle,            // 全局热键
     ToggleQuickWindow, // 快捷窗口全局热键
     ToggleClipboardWindow, // 历史剪贴板弹窗全局热键
+    Selection(SelectionPayload), // 读取选区/剪贴板工具菜单热键
     Relaunch,          // 再次双击 exe
     Tray(TrayClick),
     DirChanged,        // FS 监听命中
@@ -104,6 +112,7 @@ static TRAY_TX: OnceLock<Sender<NativeEvent>> = OnceLock::new();
 static EVENT_TX: OnceLock<Sender<NativeEvent>> = OnceLock::new();
 static CLIP_TX: OnceLock<Sender<String>> = OnceLock::new();
 static SUPPRESS_CLIP_TEXT: Mutex<Option<String>> = Mutex::new(None);
+static SUPPRESS_CLIP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CLIP_LISTENING: AtomicBool = AtomicBool::new(false);
 static WAKE: OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
 static PLUGIN_MENU_LABELS: OnceLock<Vec<String>> = OnceLock::new();
@@ -139,6 +148,7 @@ const HOTKEY_ID: i32 = 1;
 const HOTKEY_QUICK_ID: i32 = 2;
 const HOTKEY_MONITOR_DESKTOP_ID: i32 = 3;
 const HOTKEY_CLIPBOARD_ID: i32 = 4;
+const HOTKEY_SELECTION_ID: i32 = 5;
 static BALL_ENABLED: AtomicBool = AtomicBool::new(true);
 /// 是否固定悬浮球位置：固定后禁用拖动，只响应点击。
 static BALL_PINNED: AtomicBool = AtomicBool::new(false);
@@ -220,8 +230,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             wake_app();
         }
+        WM_HOTKEY if wparam as i32 == HOTKEY_SELECTION_ID => {
+            capture_selection_async();
+        }
         WM_CLIPBOARDUPDATE => {
-            if CLIP_LISTENING.load(Ordering::Relaxed) {
+            if CLIP_LISTENING.load(Ordering::Relaxed)
+                && !SUPPRESS_CLIP_ACTIVE.load(Ordering::Relaxed)
+            {
                 if let Some(text) = read_clipboard_text() {
                     let suppressed = SUPPRESS_CLIP_TEXT
                         .lock()
@@ -364,6 +379,7 @@ impl Drop for Native {
             UnregisterHotKey(self.tray_hwnd, HOTKEY_QUICK_ID);
             UnregisterHotKey(self.tray_hwnd, HOTKEY_MONITOR_DESKTOP_ID);
             UnregisterHotKey(self.tray_hwnd, HOTKEY_CLIPBOARD_ID);
+            UnregisterHotKey(self.tray_hwnd, HOTKEY_SELECTION_ID);
             if CLIP_LISTENING.swap(false, Ordering::Relaxed) {
                 RemoveClipboardFormatListener(self.tray_hwnd);
             }
@@ -437,6 +453,13 @@ impl Native {
         unsafe { UnregisterHotKey(self.tray_hwnd, HOTKEY_CLIPBOARD_ID); }
         if enabled && !spec.trim().is_empty() {
             register_hotkey_id(self.tray_hwnd, HOTKEY_CLIPBOARD_ID, spec);
+        }
+    }
+
+    pub fn update_selection_hotkey(&self, spec: &str) {
+        unsafe { UnregisterHotKey(self.tray_hwnd, HOTKEY_SELECTION_ID); }
+        if !spec.trim().is_empty() {
+            register_hotkey_id(self.tray_hwnd, HOTKEY_SELECTION_ID, spec);
         }
     }
 
@@ -1887,7 +1910,141 @@ unsafe fn data_obj_get_hglobal(
     }
 }
 
-unsafe fn read_drop_paths(data_obj: *mut core::ffi::c_void) -> Vec<String> {
+/// 读取系统剪贴板文本或文件作为回退内容。
+pub fn read_clipboard_payload() -> Option<SelectionPayload> {
+    let (files, _) = clipboard_files();
+    if !files.is_empty() {
+        return Some(SelectionPayload::Files { paths: files, from_clipboard: true });
+    }
+    if let Some(text) = read_clipboard_text() {
+        if !text.trim().is_empty() {
+            return Some(SelectionPayload::Text { text, from_clipboard: true });
+        }
+    }
+    None
+}
+
+fn send_selection_event(payload: SelectionPayload) {
+    if let Some(tx) = EVENT_TX.get() {
+        let _ = tx.send(NativeEvent::Selection(payload));
+        wake_app();
+    }
+}
+
+fn capture_selection_async() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+        VK_CONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RMENU, VK_RSHIFT, VK_SHIFT,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    std::thread::spawn(move || {
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_null() {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(fg, &mut pid) };
+            if pid == unsafe { GetCurrentProcessId() } {
+                send_selection_event(SelectionPayload::SelfWindow);
+                return;
+            }
+            if crate::explorer_up::is_explorer_or_desktop(fg) {
+                let files = crate::explorer_up::foreground_selected_files(fg);
+                if !files.is_empty() {
+                    send_selection_event(SelectionPayload::Files { paths: files, from_clipboard: false });
+                    return;
+                }
+                if let Some(fallback) = read_clipboard_payload() {
+                    send_selection_event(fallback);
+                }
+                return;
+            }
+        }
+
+        // 其他应用：先备份当前剪贴板并屏蔽历史记录，释放修饰键后发送 Ctrl+C。
+        let (backup_files, backup_cut) = clipboard_files();
+        let backup_text = if backup_files.is_empty() { read_clipboard_text() } else { None };
+        let seq_before = unsafe { GetClipboardSequenceNumber() };
+
+        SUPPRESS_CLIP_ACTIVE.store(true, Ordering::Relaxed);
+
+        let key = |vk: u16, flags: u32| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+            },
+        };
+
+        // 最多等 150ms 让用户松开 Alt，避免目标程序收到 Ctrl+Alt+C。
+        for _ in 0..10 {
+            let alt_down = unsafe {
+                GetAsyncKeyState(VK_MENU as i32) < 0
+                    || GetAsyncKeyState(VK_LMENU as i32) < 0
+                    || GetAsyncKeyState(VK_RMENU as i32) < 0
+            };
+            if !alt_down {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        let mut inputs = Vec::with_capacity(8);
+        unsafe {
+            if GetAsyncKeyState(VK_MENU as i32) < 0 { inputs.push(key(VK_MENU, KEYEVENTF_KEYUP)); }
+            if GetAsyncKeyState(VK_LMENU as i32) < 0 { inputs.push(key(VK_LMENU, KEYEVENTF_KEYUP)); }
+            if GetAsyncKeyState(VK_RMENU as i32) < 0 { inputs.push(key(VK_RMENU, KEYEVENTF_KEYUP)); }
+            if GetAsyncKeyState(VK_SHIFT as i32) < 0 { inputs.push(key(VK_SHIFT, KEYEVENTF_KEYUP)); }
+            if GetAsyncKeyState(VK_LSHIFT as i32) < 0 { inputs.push(key(VK_LSHIFT, KEYEVENTF_KEYUP)); }
+            if GetAsyncKeyState(VK_RSHIFT as i32) < 0 { inputs.push(key(VK_RSHIFT, KEYEVENTF_KEYUP)); }
+        }
+        inputs.push(key(VK_CONTROL, 0));
+        inputs.push(key(b'C' as u16, 0));
+        inputs.push(key(b'C' as u16, KEYEVENTF_KEYUP));
+        inputs.push(key(VK_CONTROL, KEYEVENTF_KEYUP));
+        unsafe {
+            SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+        }
+
+        let mut changed = false;
+        for _ in 0..15 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            if unsafe { GetClipboardSequenceNumber() } != seq_before {
+                changed = true;
+                break;
+            }
+        }
+
+        let result = if changed {
+            let (new_files, _) = clipboard_files();
+            let got = if !new_files.is_empty() {
+                Some(SelectionPayload::Files { paths: new_files, from_clipboard: false })
+            } else {
+                read_clipboard_text()
+                    .filter(|t| !t.trim().is_empty())
+                    .map(|text| SelectionPayload::Text { text, from_clipboard: false })
+            };
+            // 恢复原剪贴板内容（仍在抑制历史记录期间）。
+            if !backup_files.is_empty() {
+                let _ = set_files_clipboard(&backup_files, backup_cut);
+            } else if let Some(prev) = backup_text {
+                let _ = set_clipboard_text(&prev);
+            }
+            // 给延迟投递的 WM_CLIPBOARDUPDATE 留出短暂缓冲再解除抑制。
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            got
+        } else {
+            None
+        };
+        SUPPRESS_CLIP_ACTIVE.store(false, Ordering::Relaxed);
+
+        if let Some(payload) = result {
+            send_selection_event(payload);
+        } else if let Some(fallback) = read_clipboard_payload() {
+            send_selection_event(fallback);
+        }
+    });
+}
+
+pub(crate) unsafe fn read_drop_paths(data_obj: *mut core::ffi::c_void) -> Vec<String> {
     let mut paths = Vec::new();
     unsafe {
         let Some(mut med) = data_obj_get_hglobal(data_obj, CF_HDROP) else {
@@ -3375,7 +3532,7 @@ pub fn cursor_and_work_area(at_cursor: Option<(i32, i32)>) -> (f32, f32, f32, f3
     )
 }
 
-fn dwm_disable_transitions(hwnd: HWND) {
+pub(crate) fn dwm_disable_transitions(hwnd: HWND) {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     type DwmSetWindowAttributeFn = unsafe extern "system" fn(
         HWND,

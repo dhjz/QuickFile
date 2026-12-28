@@ -73,6 +73,8 @@ pub struct Settings {
     pub clipboard_max_count: usize,
     /// 历史剪贴板弹窗全局快捷键（默认 alt+v）。
     pub clipboard_hotkey: String,
+    /// 读取当前选区/剪贴板并弹出工具菜单的全局快捷键（默认 alt+2，留空禁用）。
+    pub selection_hotkey: String,
 }
 
 impl Default for Settings {
@@ -99,6 +101,7 @@ impl Default for Settings {
             explorer_blank_double_click_up: false,
             clipboard_max_count: 0,
             clipboard_hotkey: "alt+v".into(),
+            selection_hotkey: "alt+2".into(),
         }
     }
 }
@@ -158,6 +161,11 @@ impl Settings {
         s.clipboard_max_count = s.clipboard_max_count.min(crate::clipboard::MAX_CLIPBOARD_COUNT);
         if crate::hotkey::parse_hotkey(&s.clipboard_hotkey).is_none() {
             s.clipboard_hotkey = "alt+v".into();
+        }
+        if !s.selection_hotkey.trim().is_empty()
+            && crate::hotkey::parse_hotkey(&s.selection_hotkey).is_none()
+        {
+            s.selection_hotkey = "alt+2".into();
         }
         let staging_pruned = s.prune_staging();
         let quick_pruned = s.prune_quick_items();

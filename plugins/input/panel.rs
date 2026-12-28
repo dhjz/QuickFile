@@ -58,6 +58,7 @@ pub struct InputPanelState {
     anchor_x: i32,
     anchor_y: i32,
     last_win_size: (i32, i32),
+    last_pointer: Option<(f32, f32)>,
     // 异步结果
     rule_items: Vec<ResultItem>,
     file_items: Vec<ResultItem>,
@@ -125,6 +126,7 @@ impl InputPanelState {
             anchor_x: 0,
             anchor_y: 0,
             last_win_size: (0, 0),
+            last_pointer: None,
             rule_items: Vec::new(),
             file_items: Vec::new(),
             translate_items: Vec::new(),
@@ -326,6 +328,7 @@ impl InputPanelState {
         self.was_focused = false;
         self.focus_input_next = true;
         self.select_all_next = !self.query.is_empty();
+        self.last_pointer = None;
         self.opened_at = Instant::now();
         self.open = true;
 
@@ -338,9 +341,9 @@ impl InputPanelState {
 
         let win = panel_window();
         if app.windows().contains(&win) {
+            apply_win32_bounds_and_style(x, y, width as i32, idle_h as i32, true);
             app.show_window(win);
             app.focus_window(win);
-            apply_win32_bounds_and_style(x, y, width as i32, idle_h as i32, true);
         } else {
             let dark = self.cfg.resolved_dark();
             let options = Options::new(PANEL_WINDOW_TITLE)
@@ -371,6 +374,7 @@ impl InputPanelState {
     /// 面板隐藏时统一收口：立即收缩工作集，并在空闲 15s 后主动唤醒卸载 mmap 与图标缓存。
     pub fn on_hidden(&mut self) {
         self.open = false;
+        self.last_pointer = None;
         self.search_seq.fetch_add(1, Ordering::Relaxed);
         self.searching.store(false, Ordering::Relaxed);
         trim_memory();
@@ -680,6 +684,16 @@ impl InputPanelState {
         if target_sz != self.last_win_size {
             self.last_win_size = target_sz;
             apply_win32_bounds_and_style(self.anchor_x, self.anchor_y, target_sz.0, target_sz.1, false);
+        }
+
+        // 仅在鼠标真实移动时才切换悬停选中项，避免静止鼠标覆盖键盘上下键导航。
+        let cur_pointer = ui.input().pointer;
+        let pointer_moved = matches!(
+            (self.last_pointer, cur_pointer),
+            (Some(prev), Some(cur)) if (prev.0 - cur.0).abs() > 3.0 || (prev.1 - cur.1).abs() > 3.0
+        );
+        if cur_pointer.is_some() && (self.last_pointer.is_none() || pointer_moved) {
+            self.last_pointer = cur_pointer;
         }
 
         // 键盘上下循环导航（使用 take_key，确保输入框聚焦时也能移动选中项并自动滚入视图）
@@ -1010,7 +1024,7 @@ impl InputPanelState {
                             if scroll_active && selected {
                                 ui.scroll_into_view(&resp);
                             }
-                            if resp.hovered() && self.active_idx != i {
+                            if pointer_moved && resp.hovered() && self.active_idx != i {
                                 self.active_idx = i;
                             }
                             if resp.clicked() && exec_item.is_none() {
@@ -1200,6 +1214,7 @@ fn apply_win32_bounds_and_style(x: i32, y: i32, log_w: i32, log_h: i32, activate
         if hwnd.is_null() {
             return;
         }
+        crate::win::dwm_disable_transitions(hwnd);
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
         let new_ex = (ex & !(WS_EX_APPWINDOW as i32)) | (WS_EX_TOOLWINDOW | WS_EX_TOPMOST) as i32;
         if new_ex != ex {

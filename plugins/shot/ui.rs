@@ -176,8 +176,8 @@ pub enum PreviewBarAction {
 }
 
 // 逻辑尺寸（实际物理尺寸会乘以显示器 DPI scale）
-pub const TOOLBAR_LOG_W: f32 = 596.0;
-pub const TOOLBAR_OCR_LOG_W: f32 = 644.0;
+pub const TOOLBAR_LOG_W: f32 = 612.0;
+pub const TOOLBAR_OCR_LOG_W: f32 = 660.0;
 pub const TOOLBAR_LOG_H: f32 = 44.0;
 pub const SCROLL_BAR_LOG_W: f32 = 520.0;
 pub const SCROLL_BAR_LOG_H: f32 = 54.0;
@@ -480,57 +480,57 @@ impl App for ToolbarApp {
                         .items_center(),
                 )
                 .children(|ui| {
-                    let b_rect = ui.button("").icon(IconName::WindowMaximize).icon_only().small().tooltip("矩形标注");
+                    let b_rect = ui.button("").icon(IconName::WindowMaximize).icon_only().small();
                     let b_rect = if self.active_tool == AnnotTool::Rect { b_rect.primary() } else { b_rect };
                     if b_rect.clicked() {
                         self.clicked = Some(ToolbarAction::AnnotRect);
                     }
-                    let b_arrow = ui.button("").icon(IconName::ArrowUpRight).icon_only().small().tooltip("箭头标注");
+                    let b_arrow = ui.button("").icon(IconName::ArrowUpRight).icon_only().small();
                     let b_arrow = if self.active_tool == AnnotTool::Arrow { b_arrow.primary() } else { b_arrow };
                     if b_arrow.clicked() {
                         self.clicked = Some(ToolbarAction::AnnotArrow);
                     }
-                    let b_mosaic = ui.button("").icon(IconName::Modules).icon_only().small().tooltip("马赛克打码");
+                    let b_mosaic = ui.button("").icon(IconName::Modules).icon_only().small();
                     let b_mosaic = if self.active_tool == AnnotTool::Mosaic { b_mosaic.primary() } else { b_mosaic };
                     if b_mosaic.clicked() {
                         self.clicked = Some(ToolbarAction::AnnotMosaic);
                     }
-                    if ui.button("").icon(IconName::Undo).icon_only().small().tooltip("撤销 (Ctrl+Z)").disabled(!self.can_undo).clicked() {
+                    if ui.button("").icon(IconName::Undo).icon_only().small().tooltip("Ctrl+Z").disabled(!self.can_undo).clicked() {
                         self.clicked = Some(ToolbarAction::Undo);
                     }
                     ui.container(Style::row().w(1.0).h(18.0).bg(border).mx(2));
-                    if ui.button("自动").icon(IconName::Play).small().tooltip("自动滚动长截图 (S)").clicked() {
+                    if ui.button("自动").icon(IconName::Play).small().tooltip("S").clicked() {
                         self.clicked = Some(ToolbarAction::AutoScroll);
                     }
-                    if ui.button("手动").icon(IconName::ChevronDown).small().tooltip("手动滚动长截图 (M)").clicked() {
+                    if ui.button("手动").icon(IconName::ChevronDown).small().tooltip("M").clicked() {
                         self.clicked = Some(ToolbarAction::ManualScroll);
                     }
-                    if ui.button("录屏").small().tooltip("区域录屏 (MP4)").clicked() {
+                    if ui.button("录屏").small().clicked() {
                         self.clicked = Some(ToolbarAction::Record);
                     }
-                    if ui.button("").icon(IconName::Timer).icon_only().small().tooltip("延时截图 (3s/5s)").clicked() {
+                    if ui.button("").icon(IconName::Timer).icon_only().small().clicked() {
                         self.clicked = Some(ToolbarAction::DelayShot);
                     }
-                    if ui.button("QR").small().tooltip("识别二维码 (Q)").clicked() {
+                    if ui.button("QR").small().tooltip("Q").clicked() {
                         self.clicked = Some(ToolbarAction::ScanQr);
                     }
-                    if self.ocr_enabled && ui.button("OCR").small().tooltip("文字识别 (O)").clicked() {
+                    if self.ocr_enabled && ui.button("OCR").small().tooltip("O").clicked() {
                         self.clicked = Some(ToolbarAction::Ocr);
                     }
                     ui.container(Style::row().w(1.0).h(18.0).bg(border).mx(2));
-                    if ui.button(fmt_label).small().tooltip("切换保存格式").clicked() {
+                    if ui.button(fmt_label).small().clicked() {
                         self.clicked = Some(ToolbarAction::PickFormat);
                     }
-                    if ui.button("").icon(IconName::Save).icon_only().small().tooltip("保存 (Ctrl+S)").clicked() {
+                    if ui.button("").icon(IconName::Save).icon_only().small().tooltip("Ctrl+S").clicked() {
                         self.clicked = Some(ToolbarAction::Save);
                     }
-                    if ui.button("").icon(IconName::FolderOpen).icon_only().small().tooltip("另存为").clicked() {
+                    if ui.button("另存").small().clicked() {
                         self.clicked = Some(ToolbarAction::SaveAs);
                     }
-                    if ui.button("复制").icon(IconName::Copy).primary().small().tooltip("复制 (Enter / Ctrl+C)").clicked() {
+                    if ui.button("复制").icon(IconName::Copy).primary().small().tooltip("Enter / Ctrl+C").clicked() {
                         self.clicked = Some(ToolbarAction::Copy);
                     }
-                    if ui.button("").icon(IconName::Close).icon_only().danger().small().tooltip("取消 (Esc)").clicked() {
+                    if ui.button("").icon(IconName::Close).icon_only().danger().small().tooltip("Esc").clicked() {
                         self.clicked = Some(ToolbarAction::Cancel);
                     }
                 });
