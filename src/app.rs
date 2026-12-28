@@ -300,7 +300,7 @@ enum BallMenuSource {
 
 enum BallToolView {
     Menu { paths: Vec<String>, ocr_enabled: bool, source: BallMenuSource },
-    TextMenu { text: String, source: BallMenuSource },
+    TextMenu { text: String, source: BallMenuSource, show_translate: bool },
     TextResult { title: &'static str, text: String },
     Color(crate::clipboard::ColorValue, cpui::Bitmap),
     Qr { bmp: cpui::Bitmap, w: u32, h: u32, rgba: Vec<u8> },
@@ -4144,24 +4144,37 @@ impl FilesApp {
     }
 
     fn open_ball_text_menu(&mut self, app: &mut AppControl, text: String, source: BallMenuSource) {
+        let total_chars = text.chars().count();
+        let has_search = total_chars <= 200;
+        let has_url_enc = total_chars <= 1000;
+        let has_qr = total_chars <= 1000;
         let has_color = crate::clipboard::parse_color(&text).is_some();
         let has_ts = crate::clipboard::parse_timestamp_local(&text).is_some();
         let has_b64_dec = !has_color && !has_ts && text.len() <= 16_384
             && crate::clipboard::base64_decode_utf8(&text).is_some();
         let has_url_dec = crate::clipboard::url_decode(&text).is_some();
         #[cfg(all(windows, feature = "plugin-input"))]
-        let has_translate = true;
+        let show_translate = {
+            let max_chars = crate::plugins::input::config::InputConfig::load()
+                .translate
+                .translate_max_chars
+                .max(20);
+            total_chars <= max_chars
+        };
         #[cfg(not(all(windows, feature = "plugin-input")))]
-        let has_translate = false;
+        let show_translate = false;
 
-        let rows = usize::from(has_translate)
+        let rows = usize::from(has_search) * 2
+            + usize::from(show_translate)
             + usize::from(has_color)
             + usize::from(has_ts)
             + usize::from(has_b64_dec)
             + usize::from(has_url_dec)
-            + 6; // GitHub 搜索、百度搜索、Base64 编码、URL 编码、生成二维码、字符统计
+            + usize::from(has_url_enc)
+            + usize::from(has_qr)
+            + 2; // Base64 编码、字符统计
         let h = 52.0 + rows.max(1) as f32 * 34.0;
-        self.ball_tool_view = Some(BallToolView::TextMenu { text, source });
+        self.ball_tool_view = Some(BallToolView::TextMenu { text, source, show_translate });
         self.show_ball_tool_window(app, 235.0, h, false);
     }
 
@@ -4401,7 +4414,7 @@ impl FilesApp {
                         action = Some(Action::Close);
                     }
                 }
-                BallToolView::TextMenu { text, source } => {
+                BallToolView::TextMenu { text, source, show_translate } => {
                     let preview = crate::clipboard::preview_text(text);
                     let header = match source {
                         BallMenuSource::Drop => preview,
@@ -4428,19 +4441,19 @@ impl FilesApp {
                     let url_dec = crate::clipboard::url_decode(text);
                     let total_chars = text.chars().count();
                     let non_ws = text.chars().filter(|c| !c.is_whitespace()).count();
-                    let lines = text.lines().count().max(1);
-                    let bytes = text.len();
+                    let has_search = total_chars <= 200;
+                    let has_url_enc = total_chars <= 1000;
+                    let has_qr = total_chars <= 1000;
 
-                    #[cfg(all(windows, feature = "plugin-input"))]
-                    let has_translate = 1usize;
-                    #[cfg(not(all(windows, feature = "plugin-input")))]
-                    let has_translate = 0usize;
-                    let total_rows = (has_translate
+                    let total_rows = (usize::from(has_search) * 2
+                        + usize::from(*show_translate)
                         + usize::from(color_val.is_some())
                         + usize::from(ts_val.is_some())
                         + usize::from(b64_dec.is_some())
                         + usize::from(url_dec.is_some())
-                        + 6)
+                        + usize::from(has_url_enc)
+                        + usize::from(has_qr)
+                        + 2)
                         .max(1);
                     let mut active_idx = cur_hover.unwrap_or(0).min(total_rows - 1);
                     if move_down {
@@ -4484,7 +4497,7 @@ impl FilesApp {
                             || key_ch.is_some_and(|c| ui.shortcut_pressed(Shortcut::new(c)))
                     };
 
-                    if menu_row(ui, Some('1'), IconName::Search, "百度搜索") {
+                    if has_search && menu_row(ui, Some('1'), IconName::Search, "百度搜索") {
                         #[cfg(windows)]
                         win::shell_open(&format!(
                             "https://www.baidu.com/s?wd={}",
@@ -4492,7 +4505,7 @@ impl FilesApp {
                         ));
                         action = Some(Action::Close);
                     }
-                    if menu_row(ui, Some('2'), IconName::Search, "GitHub 搜索") {
+                    if has_search && menu_row(ui, Some('2'), IconName::Search, "GitHub 搜索") {
                         #[cfg(windows)]
                         win::shell_open(&format!(
                             "https://github.com/search?q={}",
@@ -4501,9 +4514,10 @@ impl FilesApp {
                         action = Some(Action::Close);
                     }
                     #[cfg(all(windows, feature = "plugin-input"))]
-                    if menu_row(ui, Some('3'), IconName::ExternalLink, "翻译文本") {
+                    if *show_translate && menu_row(ui, Some('3'), IconName::ExternalLink, "翻译文本") {
                         action = Some(Action::RunTranslate(text.clone()));
                     }
+                    let _ = show_translate;
                     if let Some(cv) = color_val {
                         if menu_row(ui, Some('4'), IconName::Info, &format!("颜色预览 · {}", cv.hex())) {
                             action = Some(Action::ShowColor(cv));
@@ -4530,18 +4544,14 @@ impl FilesApp {
                             action = Some(Action::ShowTextResult { title: "URL 解码", text: dec });
                         }
                     }
-                    if menu_row(ui, Some('9'), IconName::FileCode, "URL 编码") {
+                    if has_url_enc && menu_row(ui, Some('9'), IconName::FileCode, "URL 编码") {
                         let enc = crate::clipboard::url_encode(text);
                         action = Some(Action::ShowTextResult { title: "URL 编码", text: enc });
                     }
-                    if menu_row(ui, Some('a'), IconName::Camera, "生成二维码") {
+                    if has_qr && menu_row(ui, Some('a'), IconName::Camera, "生成二维码") {
                         action = Some(Action::ShowQr(text.clone()));
                     }
-                    if menu_row(ui, None, IconName::FileText, &format!("字符统计 · 总: {total_chars}, 非空白: {non_ws}")) {
-                        action = Some(Action::Notice(format!(
-                            "共 {total_chars} 字符（非空白 {non_ws}）· {bytes} 字节 · {lines} 行"
-                        )));
-                    }
+                    let _ = menu_row(ui, None, IconName::FileText, &format!("字符 · {non_ws} / {total_chars}"));
                 }
                 BallToolView::TextResult { title, text } => {
                     ui.row().w_fill().items_center().children(|ui| {
