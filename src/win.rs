@@ -56,9 +56,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
     GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     GetAncestor, GA_ROOT, GetCursorPos, WindowFromPoint, LoadCursorW, SetCursor, IDC_NO,
-    HWND_BOTTOM, HWND_MESSAGE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HWND_BOTTOM, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
     HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, LoadImageW, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    PostMessageW, RegisterClassW, ShowWindow, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, SWP_FRAMECHANGED,
+    PostMessageW, RegisterClassW, RegisterWindowMessageW, ShowWindow, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SetForegroundWindow, SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW,
     SetWindowPos, TrackPopupMenu, TPM_RETURNCMD, TPM_RIGHTBUTTON, GWLP_WNDPROC, WINDOWPOS,
@@ -116,6 +116,7 @@ static SUPPRESS_CLIP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CLIP_LISTENING: AtomicBool = AtomicBool::new(false);
 static WAKE: OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
 static PLUGIN_MENU_LABELS: OnceLock<Vec<String>> = OnceLock::new();
+static TASKBAR_CREATED_MSG: OnceLock<u32> = OnceLock::new();
 
 pub fn set_plugin_menu_items(labels: Vec<String>) {
     let _ = PLUGIN_MENU_LABELS.set(labels);
@@ -208,6 +209,10 @@ pub fn watch_show_event() {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if TASKBAR_CREATED_MSG.get().is_some_and(|&m| m != 0 && msg == m) {
+        install_tray(hwnd);
+        return 0;
+    }
     match msg {
         WM_HOTKEY if wparam as i32 == HOTKEY_ID => {
             if let Some(tx) = EVENT_TX.get() {
@@ -415,8 +420,11 @@ impl Native {
                 hbrBackground: std::ptr::null_mut(), lpszMenuName: std::ptr::null(),
             };
             RegisterClassW(&wc);
+            let tc = wide("TaskbarCreated");
+            let _ = TASKBAR_CREATED_MSG.set(RegisterWindowMessageW(tc.as_ptr()));
+            // Must be a hidden top-level window (not HWND_MESSAGE) to receive TaskbarCreated broadcasts.
             let hwnd = CreateWindowExW(0, CLASS.as_ptr(), TITLE.as_ptr(), 0, 0, 0, 0, 0,
-                HWND_MESSAGE, std::ptr::null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null());
+                std::ptr::null_mut(), std::ptr::null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null());
             if hwnd.is_null() { log::error("消息窗口创建失败"); return None; }
             install_tray(hwnd);
             // 注册配置里写的全局组合键（如 alt+q）和快捷窗口热键（默认 alt+1）。
