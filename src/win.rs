@@ -1119,6 +1119,19 @@ pub fn clear_clipboard() {
     }
 }
 
+/// 打开剪贴板（远程桌面/UU远程等工具可能短暂占用剪贴板，简单重试几次避免瞬时失败）。
+fn open_clipboard_retry(hwnd: HWND) -> bool {
+    for i in 0..5 {
+        if unsafe { OpenClipboard(hwnd) } != 0 {
+            return true;
+        }
+        if i < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    false
+}
+
 /// 从剪贴板读取 CF_HDROP 文件列表及是否为剪切（资源管理器 Ctrl+C/X 后可在面板里 Ctrl+V 粘贴）。
 pub fn clipboard_files() -> (Vec<String>, bool) {
     let mut out = Vec::new();
@@ -1127,7 +1140,7 @@ pub fn clipboard_files() -> (Vec<String>, bool) {
         if IsClipboardFormatAvailable(CF_HDROP as u32) == 0 {
             return (out, cut);
         }
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        if !open_clipboard_retry(std::ptr::null_mut()) {
             return (out, cut);
         }
         let effect_fmt = RegisterClipboardFormatW(wide("Preferred DropEffect").as_ptr());
@@ -1163,6 +1176,416 @@ pub fn clipboard_files() -> (Vec<String>, bool) {
     (out, cut)
 }
 
+/// 远程桌面（RDP）/ UU远程 / 压缩包等通过 FileGroupDescriptorW + FileContents 提供的虚拟文件描述。
+#[derive(Debug, Clone)]
+pub struct VirtualFileDesc {
+    pub index: i32,
+    pub rel_path: std::path::PathBuf,
+    pub is_dir: bool,
+    pub size: Option<u64>,
+}
+
+const FD_ATTRIBUTES: u32 = 0x0000_0004;
+const FD_FILESIZE: u32 = 0x0000_0040;
+const FILE_ATTRIBUTE_DIRECTORY_FLAG: u32 = 0x0000_0010;
+const DVASPECT_CONTENT: u32 = 1;
+const TYMED_HGLOBAL: u32 = 1;
+const TYMED_ISTREAM: u32 = 4;
+const S_FALSE_HR: HRESULT = 1;
+
+#[repr(C)]
+struct FormatEtc {
+    cf_format: u16,
+    ptd: *mut core::ffi::c_void,
+    dw_aspect: u32,
+    lindex: i32,
+    tymed: u32,
+}
+
+#[repr(C)]
+struct StgMedium {
+    tymed: u32,
+    u: *mut core::ffi::c_void,
+    punk_for_release: *mut core::ffi::c_void,
+}
+
+#[repr(C)]
+struct FileDescriptorW {
+    dw_flags: u32,
+    clsid: GUID,
+    sizel: [i32; 2],
+    pointl: [i32; 2],
+    dw_file_attributes: u32,
+    ft_creation_time: [u32; 2],
+    ft_last_access_time: [u32; 2],
+    ft_last_write_time: [u32; 2],
+    n_file_size_high: u32,
+    n_file_size_low: u32,
+    c_file_name: [u16; 260],
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn OleGetClipboard(pp_data_obj: *mut *mut core::ffi::c_void) -> HRESULT;
+    fn ReleaseStgMedium(pmedium: *mut StgMedium);
+    fn OleUninitialize();
+}
+
+struct OleGuard(bool);
+impl OleGuard {
+    fn init() -> Self {
+        let hr = unsafe { OleInitialize(std::ptr::null()) };
+        Self(hr == S_OK || hr == S_FALSE_HR)
+    }
+}
+impl Drop for OleGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { OleUninitialize(); }
+        }
+    }
+}
+
+fn sanitize_virtual_rel_path(raw: &str) -> Option<std::path::PathBuf> {
+    let mut clean = std::path::PathBuf::new();
+    for part in raw.split(['\\', '/']) {
+        if part.is_empty() || part == "." || part == ".." {
+            continue;
+        }
+        // 跳过带盘符前缀的异常片段（如 "C:"）
+        if part.len() == 2 && part.as_bytes()[1] == b':' && part.as_bytes()[0].is_ascii_alphabetic() {
+            continue;
+        }
+        clean.push(part);
+    }
+    if clean.as_os_str().is_empty() { None } else { Some(clean) }
+}
+
+unsafe fn ole_get_clipboard_retry() -> Result<*mut core::ffi::c_void, HRESULT> {
+    let mut last_hr = -1i32;
+    for i in 0..3 {
+        let mut obj: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hr = unsafe { OleGetClipboard(&mut obj) };
+        if hr == S_OK && !obj.is_null() {
+            return Ok(obj);
+        }
+        last_hr = hr;
+        if i < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    Err(last_hr)
+}
+
+unsafe fn ole_get_data(
+    data_obj: *mut core::ffi::c_void,
+    cf_format: u32,
+    lindex: i32,
+    tymed: u32,
+) -> Result<StgMedium, HRESULT> {
+    type GetDataFn = unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const FormatEtc,
+        *mut StgMedium,
+    ) -> HRESULT;
+    unsafe {
+        let vtbl = *(data_obj as *const *const *const core::ffi::c_void);
+        let get_data: GetDataFn = std::mem::transmute(*vtbl.add(3));
+        let fmt = FormatEtc {
+            cf_format: cf_format as u16,
+            ptd: std::ptr::null_mut(),
+            dw_aspect: DVASPECT_CONTENT,
+            lindex,
+            tymed,
+        };
+        let mut medium = StgMedium {
+            tymed: 0,
+            u: std::ptr::null_mut(),
+            punk_for_release: std::ptr::null_mut(),
+        };
+        let hr = get_data(data_obj, &fmt, &mut medium);
+        if hr == S_OK { Ok(medium) } else { Err(hr) }
+    }
+}
+
+unsafe fn read_file_group_descriptor_w(
+    data_obj: *mut core::ffi::c_void,
+    fmt_fgdw: u32,
+) -> Result<Vec<VirtualFileDesc>, String> {
+    unsafe {
+        let mut medium = ole_get_data(data_obj, fmt_fgdw, -1, TYMED_HGLOBAL)
+            .map_err(|hr| format!("读取虚拟文件列表失败: 0x{:08x}", hr as u32))?;
+        if medium.tymed != TYMED_HGLOBAL || medium.u.is_null() {
+            ReleaseStgMedium(&mut medium);
+            return Err("虚拟文件列表格式不受支持".into());
+        }
+        let ptr = GlobalLock(medium.u) as *const u8;
+        let total_size = windows_sys::Win32::System::Memory::GlobalSize(medium.u);
+        let mut out = Vec::new();
+        if !ptr.is_null() && total_size >= 4 {
+            let count = u32::from_le_bytes(std::slice::from_raw_parts(ptr, 4).try_into().unwrap_or([0; 4])) as usize;
+            let stride = std::mem::size_of::<FileDescriptorW>();
+            let max_items = (total_size - 4) / stride;
+            let n = count.min(max_items);
+            out.reserve(n);
+            for i in 0..n {
+                let fd: FileDescriptorW = std::ptr::read_unaligned(ptr.add(4 + i * stride) as *const FileDescriptorW);
+                let name_len = fd.c_file_name.iter().position(|&c| c == 0).unwrap_or(fd.c_file_name.len());
+                let raw_name = String::from_utf16_lossy(&fd.c_file_name[..name_len]);
+                let Some(rel_path) = sanitize_virtual_rel_path(&raw_name) else {
+                    continue;
+                };
+                let is_dir = (fd.dw_flags & FD_ATTRIBUTES != 0)
+                    && (fd.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY_FLAG != 0);
+                let size = (fd.dw_flags & FD_FILESIZE != 0)
+                    .then(|| ((fd.n_file_size_high as u64) << 32) | (fd.n_file_size_low as u64));
+                out.push(VirtualFileDesc { index: i as i32, rel_path, is_dir, size });
+            }
+        }
+        if !ptr.is_null() {
+            GlobalUnlock(medium.u);
+        }
+        ReleaseStgMedium(&mut medium);
+        Ok(out)
+    }
+}
+
+/// 读取剪贴板中的虚拟文件元数据（FileGroupDescriptorW），不立即拉取文件内容。
+pub fn clipboard_virtual_files() -> Result<Option<Vec<VirtualFileDesc>>, String> {
+    unsafe {
+        let fmt_fgdw = RegisterClipboardFormatW(wide("FileGroupDescriptorW").as_ptr());
+        if fmt_fgdw == 0 || IsClipboardFormatAvailable(fmt_fgdw) == 0 {
+            return Ok(None);
+        }
+        let _ole = OleGuard::init();
+        let data_obj = ole_get_clipboard_retry()
+            .map_err(|hr| format!("访问剪贴板失败: 0x{:08x}", hr as u32))?;
+        let res = read_file_group_descriptor_w(data_obj, fmt_fgdw);
+        release_com(data_obj);
+        match res {
+            Ok(list) if list.is_empty() => Ok(None),
+            Ok(list) => Ok(Some(list)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn unique_virtual_top_name(into: &Path, name: &std::ffi::OsStr, is_dir: bool) -> std::ffi::OsString {
+    if !into.join(name).exists() {
+        return name.to_os_string();
+    }
+    let p = Path::new(name);
+    let (stem, ext) = if is_dir {
+        (p.to_string_lossy().into_owned(), String::new())
+    } else {
+        (
+            p.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            p.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default(),
+        )
+    };
+    let mut i = 2usize;
+    loop {
+        let candidate = if ext.is_empty() {
+            format!("{stem} ({i})")
+        } else {
+            format!("{stem} ({i}).{ext}")
+        };
+        if !into.join(&candidate).exists() {
+            return candidate.into();
+        }
+        i += 1;
+    }
+}
+
+/// 在独立 STA 线程中调用：通过 OleGetClipboard + FileContents 流式写出远程/虚拟文件并回调实时速度。
+pub fn paste_virtual_files_from_clipboard(
+    descs: &[VirtualFileDesc],
+    into: &Path,
+    overwrite: bool,
+    mut on_progress: impl FnMut(&str, u64, u64, u64),
+) -> Result<(usize, u64, f64), String> {
+    use std::collections::{HashMap, HashSet};
+    use std::io::Write;
+    use std::time::Instant;
+
+    let _ole = OleGuard::init();
+    let data_obj = unsafe { ole_get_clipboard_retry() }
+        .map_err(|hr| format!("访问剪贴板失败: 0x{:08x}", hr as u32))?;
+    let fmt_fgdw = unsafe { RegisterClipboardFormatW(wide("FileGroupDescriptorW").as_ptr()) };
+    let fmt_contents = unsafe { RegisterClipboardFormatW(wide("FileContents").as_ptr()) };
+    if fmt_contents == 0 {
+        unsafe { release_com(data_obj); }
+        return Err("无法注册 FileContents 格式".into());
+    }
+    // 触发延迟渲染提供方初始化当前 IDataObject 的虚拟文件快照。
+    if fmt_fgdw != 0 {
+        if let Ok(mut m) = unsafe { ole_get_data(data_obj, fmt_fgdw, -1, TYMED_HGLOBAL) } {
+            unsafe { ReleaseStgMedium(&mut m); }
+        }
+    }
+
+    let total_bytes = if descs.iter().filter(|d| !d.is_dir).all(|d| d.size.is_some()) {
+        descs.iter().filter(|d| !d.is_dir).filter_map(|d| d.size).sum()
+    } else {
+        0
+    };
+
+    let mut top_is_dir: HashMap<std::ffi::OsString, bool> = HashMap::new();
+    for d in descs {
+        let mut comps = d.rel_path.components();
+        if let Some(first) = comps.next() {
+            let is_top_dir = d.is_dir || comps.next().is_some();
+            let entry = top_is_dir.entry(first.as_os_str().to_os_string()).or_insert(false);
+            *entry |= is_top_dir;
+        }
+    }
+    let mut top_map: HashMap<std::ffi::OsString, std::ffi::OsString> = HashMap::new();
+    for (top, is_dir) in top_is_dir {
+        let mapped = if overwrite {
+            top.clone()
+        } else {
+            unique_virtual_top_name(into, &top, is_dir)
+        };
+        top_map.insert(top, mapped);
+    }
+
+    let started = Instant::now();
+    let mut last_tick = started;
+    let mut last_bytes = 0u64;
+    let mut done_bytes = 0u64;
+    let mut speed_bps = 0u64;
+    let mut ok_tops: HashSet<std::ffi::OsString> = HashSet::new();
+    let mut last_err: Option<String> = None;
+    let mut buf = vec![0u8; 128 * 1024];
+
+    for desc in descs {
+        let mut comps = desc.rel_path.components();
+        let Some(first) = comps.next() else { continue };
+        let top_orig = first.as_os_str().to_os_string();
+        let mapped_top = top_map.get(&top_orig).cloned().unwrap_or_else(|| top_orig.clone());
+        let mut dest = into.join(&mapped_top);
+        for c in comps {
+            dest.push(c.as_os_str());
+        }
+
+        if desc.is_dir {
+            match std::fs::create_dir_all(&dest) {
+                Ok(()) => { ok_tops.insert(top_orig); }
+                Err(e) => { last_err = Some(e.to_string()); }
+            }
+            continue;
+        }
+
+        let display_name = dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        on_progress(&display_name, done_bytes, total_bytes, speed_bps);
+
+        if let Some(parent) = dest.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                last_err = Some(e.to_string());
+                continue;
+            }
+        }
+
+        let write_res: Result<(), String> = (|| {
+            // 优先 TYMED_ISTREAM，流式读取大文件避免整文件占内存；不支持时回退 TYMED_HGLOBAL。
+            let stream_res = unsafe { ole_get_data(data_obj, fmt_contents, desc.index, TYMED_ISTREAM) };
+            match stream_res {
+                Ok(mut medium) if medium.tymed == TYMED_ISTREAM && !medium.u.is_null() => {
+                    let res = (|| {
+                        let mut file = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
+                        type ReadFn = unsafe extern "system" fn(
+                            *mut core::ffi::c_void,
+                            *mut core::ffi::c_void,
+                            u32,
+                            *mut u32,
+                        ) -> HRESULT;
+                        let vtbl = unsafe { *(medium.u as *const *const *const core::ffi::c_void) };
+                        let read_fn: ReadFn = unsafe { std::mem::transmute(*vtbl.add(3)) };
+                        loop {
+                            let mut got: u32 = 0;
+                            let hr = unsafe { read_fn(medium.u, buf.as_mut_ptr() as *mut core::ffi::c_void, buf.len() as u32, &mut got) };
+                            if hr < 0 {
+                                return Err(format!("读取远程文件失败: 0x{:08x}", hr as u32));
+                            }
+                            if got > 0 {
+                                file.write_all(&buf[..got as usize]).map_err(|e| e.to_string())?;
+                                done_bytes += got as u64;
+                                let dt = last_tick.elapsed().as_secs_f64();
+                                if dt >= 0.18 {
+                                    speed_bps = ((done_bytes - last_bytes) as f64 / dt) as u64;
+                                    last_tick = Instant::now();
+                                    last_bytes = done_bytes;
+                                    on_progress(&display_name, done_bytes, total_bytes, speed_bps);
+                                }
+                            }
+                            if hr == S_FALSE_HR || got == 0 {
+                                break;
+                            }
+                        }
+                        Ok(())
+                    })();
+                    unsafe { ReleaseStgMedium(&mut medium); }
+                    return res;
+                }
+                Ok(mut medium) => {
+                    unsafe { ReleaseStgMedium(&mut medium); }
+                }
+                Err(_) => {}
+            }
+
+            let mut medium = unsafe { ole_get_data(data_obj, fmt_contents, desc.index, TYMED_HGLOBAL) }
+                .map_err(|hr| format!("获取远程文件内容失败: 0x{:08x}", hr as u32))?;
+            if medium.tymed != TYMED_HGLOBAL || medium.u.is_null() {
+                unsafe { ReleaseStgMedium(&mut medium); }
+                return Err("远程文件内容格式不受支持".into());
+            }
+            let res = (|| {
+                let mut file = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
+                let ptr = unsafe { GlobalLock(medium.u) } as *const u8;
+                let gsize = unsafe { windows_sys::Win32::System::Memory::GlobalSize(medium.u) };
+                if !ptr.is_null() {
+                    let len = desc
+                        .size
+                        .filter(|&s| s <= gsize as u64)
+                        .map(|s| s as usize)
+                        .unwrap_or(gsize);
+                    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                    for chunk in slice.chunks(128 * 1024) {
+                        file.write_all(chunk).map_err(|e| e.to_string())?;
+                        done_bytes += chunk.len() as u64;
+                        let dt = last_tick.elapsed().as_secs_f64();
+                        if dt >= 0.18 {
+                            speed_bps = ((done_bytes - last_bytes) as f64 / dt) as u64;
+                            last_tick = Instant::now();
+                            last_bytes = done_bytes;
+                            on_progress(&display_name, done_bytes, total_bytes, speed_bps);
+                        }
+                    }
+                    unsafe { GlobalUnlock(medium.u); }
+                }
+                Ok(())
+            })();
+            unsafe { ReleaseStgMedium(&mut medium); }
+            res
+        })();
+
+        match write_res {
+            Ok(()) => { ok_tops.insert(top_orig); }
+            Err(e) => {
+                let _ = std::fs::remove_file(&dest);
+                last_err = Some(e);
+            }
+        }
+    }
+
+    unsafe { release_com(data_obj); }
+    let elapsed = started.elapsed().as_secs_f64();
+    if ok_tops.is_empty() {
+        return Err(last_err.unwrap_or_else(|| "未能粘贴任何远程文件".into()));
+    }
+    Ok((ok_tops.len(), done_bytes, elapsed))
+}
+
 /// 生成不重名的截图文件名（`截图_YYYYMMDD_HHMMSS.png`，同秒冲突时追加 `_1`、`_2`...）。
 fn next_clipboard_image_name(dir: &Path) -> (String, std::path::PathBuf) {
     use windows_sys::Win32::Foundation::SYSTEMTIME;
@@ -1190,7 +1613,7 @@ fn read_clipboard_bytes(fmt: u32) -> Option<Vec<u8>> {
         if IsClipboardFormatAvailable(fmt) == 0 {
             return None;
         }
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        if !open_clipboard_retry(std::ptr::null_mut()) {
             return None;
         }
         let mut out = None;

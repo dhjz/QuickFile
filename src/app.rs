@@ -74,8 +74,84 @@ fn resolve_dest(src: &PathBuf, into: &PathBuf, overwrite: bool) -> PathBuf {
     dest
 }
 
+/// 进度计量器：按 ~180ms 节流回调当前速度，避免高频刷新 UI。
+struct CopyMeter<'a> {
+    started: Instant,
+    last_tick: Instant,
+    last_bytes: u64,
+    done_bytes: u64,
+    total_bytes: u64,
+    speed_bps: u64,
+    buf: Vec<u8>,
+    on_progress: &'a mut dyn FnMut(&str, u64, u64, u64),
+}
+
+impl<'a> CopyMeter<'a> {
+    fn new(total_bytes: u64, on_progress: &'a mut dyn FnMut(&str, u64, u64, u64)) -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            last_tick: now,
+            last_bytes: 0,
+            done_bytes: 0,
+            total_bytes,
+            speed_bps: 0,
+            buf: vec![0u8; 128 * 1024],
+            on_progress,
+        }
+    }
+
+    fn copy_file(&mut self, src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+        use std::io::{Read, Write};
+        if src == dest {
+            return Ok(());
+        }
+        let name = src.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        (self.on_progress)(&name, self.done_bytes, self.total_bytes, self.speed_bps);
+        let mut reader = std::fs::File::open(src)?;
+        let mut writer = std::fs::File::create(dest)?;
+        loop {
+            let n = reader.read(&mut self.buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&self.buf[..n])?;
+            self.done_bytes += n as u64;
+            let dt = self.last_tick.elapsed().as_secs_f64();
+            if dt >= 0.18 {
+                self.speed_bps = ((self.done_bytes - self.last_bytes) as f64 / dt) as u64;
+                self.last_tick = Instant::now();
+                self.last_bytes = self.done_bytes;
+                (self.on_progress)(&name, self.done_bytes, self.total_bytes, self.speed_bps);
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_dir(&mut self, src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dest)?;
+        for item in std::fs::read_dir(src)? {
+            let item = item?;
+            let to = dest.join(item.file_name());
+            if item.file_type()?.is_dir() {
+                self.copy_dir(&item.path(), &to)?;
+            } else {
+                self.copy_file(&item.path(), &to)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 把外部拖进/粘贴进来的文件/文件夹复制到当前浏览目录；`overwrite` 为 false 时同名自动加序号。
-fn import_dropped(paths: &[PathBuf], into: &PathBuf, overwrite: bool) -> usize {
+fn import_dropped(
+    paths: &[PathBuf],
+    into: &PathBuf,
+    overwrite: bool,
+    on_progress: &mut dyn FnMut(&str, u64, u64, u64),
+) -> (usize, u64, f64) {
+    let total: u64 = paths.iter().map(|p| dir_size(p)).sum();
+    let mut meter = CopyMeter::new(total, on_progress);
     let mut n = 0usize;
     for src in paths {
         let name = src.file_name().unwrap_or_default();
@@ -85,17 +161,24 @@ fn import_dropped(paths: &[PathBuf], into: &PathBuf, overwrite: bool) -> usize {
         }
         let dest = resolve_dest(src, into, overwrite);
         let result = if src.is_dir() {
-            copy_dir(src, &dest)
+            meter.copy_dir(src, &dest)
         } else {
-            std::fs::copy(src, &dest).map(|_| ())
+            meter.copy_file(src, &dest)
         };
         if result.is_ok() { n += 1; }
     }
-    n
+    (n, meter.done_bytes, meter.started.elapsed().as_secs_f64())
 }
 
 /// 把剪切/资源管理器剪切的文件/文件夹移动到当前浏览目录（跨盘时回退为复制后删除源）。
-fn move_dropped(paths: &[PathBuf], into: &PathBuf, overwrite: bool) -> usize {
+fn move_dropped(
+    paths: &[PathBuf],
+    into: &PathBuf,
+    overwrite: bool,
+    on_progress: &mut dyn FnMut(&str, u64, u64, u64),
+) -> (usize, u64, f64) {
+    let total: u64 = paths.iter().map(|p| dir_size(p)).sum();
+    let mut meter = CopyMeter::new(total, on_progress);
     let mut n = 0usize;
     for src in paths {
         let name = src.file_name().unwrap_or_default();
@@ -112,9 +195,9 @@ fn move_dropped(paths: &[PathBuf], into: &PathBuf, overwrite: bool) -> usize {
             Ok(()) => Ok(()),
             Err(_) => {
                 let copied = if src.is_dir() {
-                    copy_dir(src, &dest)
+                    meter.copy_dir(src, &dest)
                 } else {
-                    std::fs::copy(src, &dest).map(|_| ())
+                    meter.copy_file(src, &dest)
                 };
                 match copied {
                     Ok(()) => if src.is_dir() { std::fs::remove_dir_all(src) } else { std::fs::remove_file(src) },
@@ -124,21 +207,29 @@ fn move_dropped(paths: &[PathBuf], into: &PathBuf, overwrite: bool) -> usize {
         };
         if result.is_ok() { n += 1; }
     }
-    n
+    (n, meter.done_bytes, meter.started.elapsed().as_secs_f64())
 }
 
-fn copy_dir(src: &PathBuf, dest: &PathBuf) -> std::io::Result<()> {
-    std::fs::create_dir_all(dest)?;
-    for item in std::fs::read_dir(src)? {
-        let item = item?;
-        let to = dest.join(item.file_name());
-        if item.file_type()?.is_dir() {
-            copy_dir(&item.path(), &to)?;
-        } else {
-            std::fs::copy(item.path(), &to)?;
+fn fmt_speed_suffix(bytes: u64, elapsed: f64) -> String {
+    if bytes == 0 {
+        return String::new();
+    }
+    let bps = if elapsed > 0.001 { (bytes as f64 / elapsed) as u64 } else { bytes };
+    format!(" ({} · {}/s)", format_size(bytes), format_size(bps))
+}
+
+#[cfg(windows)]
+fn find_virtual_conflicts(descs: &[win::VirtualFileDesc], into: &std::path::Path) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut conflicts = Vec::new();
+    for d in descs {
+        let Some(first) = d.rel_path.components().next() else { continue };
+        let top = first.as_os_str().to_string_lossy().into_owned();
+        if seen.insert(top.clone()) && into.join(&top).exists() {
+            conflicts.push(top);
         }
     }
-    Ok(())
+    conflicts
 }
 
 /// 显示模式：列表 / 图标。
@@ -266,9 +357,34 @@ struct PendingAction {
     new_name: String,
 }
 
+enum PasteSource {
+    Paths(Vec<PathBuf>),
+    #[cfg(windows)]
+    Virtual(Vec<win::VirtualFileDesc>),
+}
+
+enum PasteEvent {
+    Progress {
+        item_count: usize,
+        done: u64,
+        total: u64,
+        bps: u64,
+    },
+    Done {
+        folder_idx: usize,
+        alias: String,
+        move_mode: bool,
+        overwrite: Option<bool>,
+        count: usize,
+        bytes: u64,
+        elapsed: f64,
+        error: Option<String>,
+    },
+}
+
 struct PasteConflict {
     folder_idx: usize,
-    paths: Vec<PathBuf>,
+    source: PasteSource,
     into: PathBuf,
     conflicts: Vec<String>,
     move_mode: bool,
@@ -379,6 +495,8 @@ pub struct FilesApp {
     /// 粘贴/拖入同名冲突弹窗
     paste_conflict: Option<PasteConflict>,
     pending_open_conflict: bool,
+    /// 后台粘贴/拖入任务通道（实时显示速度与进度）
+    paste_rx: Option<std::sync::mpsc::Receiver<PasteEvent>>,
     /// 查看文件 SHA256 弹窗
     sha256_dialog: Option<Sha256State>,
     pending_open_sha256: bool,
@@ -537,6 +655,7 @@ impl FilesApp {
             new_item_select_stem: false,
             paste_conflict: None,
             pending_open_conflict: false,
+            paste_rx: None,
             sha256_dialog: None,
             pending_open_sha256: false,
             update_stage: None,
@@ -851,27 +970,154 @@ impl FilesApp {
         self.pending.push(PendingAction { kind, paths, new_name: String::new() });
     }
 
-    /// 将一批外部文件导入/移动到第 `i` 个文件夹的当前目录；若有同名文件则弹出覆盖/重命名提示。
-    fn start_import(&mut self, i: usize, paths: Vec<PathBuf>, move_mode: bool) {
-        let Some(folder) = self.settings.folders.get(i) else { return };
-        let into = PathBuf::from(&folder.current);
-        let alias = folder.alias.clone();
-        let conflicts = find_conflicts(&paths, &into);
-        if conflicts.is_empty() {
-            let n = if move_mode {
-                move_dropped(&paths, &into, false)
-            } else {
-                import_dropped(&paths, &into, false)
+    /// 在后台线程执行粘贴/导入，并在状态栏实时汇报进度与速度。
+    fn spawn_paste(
+        &mut self,
+        i: usize,
+        source: PasteSource,
+        into: PathBuf,
+        move_mode: bool,
+        overwrite: Option<bool>,
+    ) {
+        if self.paste_rx.is_some() {
+            self.set_status("正在粘贴中，请稍候");
+            return;
+        }
+        let item_count = match &source {
+            PasteSource::Paths(paths) => paths.len(),
+            #[cfg(windows)]
+            PasteSource::Virtual(descs) => descs
+                .iter()
+                .filter_map(|d| d.rel_path.components().next().map(|c| c.as_os_str().to_os_string()))
+                .collect::<BTreeSet<_>>()
+                .len(),
+        };
+        let alias = self.settings.folders.get(i).map(|f| f.alias.clone()).unwrap_or_default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = self.wake_fn();
+        let ow = overwrite.unwrap_or(false);
+        self.paste_rx = Some(rx);
+        self.set_status(if move_mode {
+            format!("正在移动 {item_count} 项…")
+        } else {
+            format!("正在粘贴 {item_count} 项…")
+        });
+        std::thread::spawn(move || {
+            let mut on_progress = |_name: &str, done: u64, total: u64, bps: u64| {
+                let _ = tx.send(PasteEvent::Progress {
+                    item_count,
+                    done,
+                    total,
+                    bps,
+                });
+                if let Some(w) = &wake {
+                    w();
+                }
             };
-            if n > 0 {
+            let res: Result<(usize, u64, f64), String> = match source {
+                PasteSource::Paths(paths) => {
+                    let r = if move_mode {
+                        move_dropped(&paths, &into, ow, &mut on_progress)
+                    } else {
+                        import_dropped(&paths, &into, ow, &mut on_progress)
+                    };
+                    Ok(r)
+                }
+                #[cfg(windows)]
+                PasteSource::Virtual(descs) => {
+                    win::paste_virtual_files_from_clipboard(&descs, &into, ow, |name, done, total, bps| {
+                        on_progress(name, done, total, bps);
+                    })
+                }
+            };
+            match res {
+                Ok((count, bytes, elapsed)) => {
+                    let _ = tx.send(PasteEvent::Done {
+                        folder_idx: i,
+                        alias,
+                        move_mode,
+                        overwrite,
+                        count,
+                        bytes,
+                        elapsed,
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(PasteEvent::Done {
+                        folder_idx: i,
+                        alias,
+                        move_mode,
+                        overwrite,
+                        count: 0,
+                        bytes: 0,
+                        elapsed: 0.0,
+                        error: Some(err),
+                    });
+                }
+            }
+            if let Some(w) = &wake {
+                w();
+            }
+        });
+    }
+
+    fn poll_paste_events(&mut self) {
+        let mut finished = None;
+        if let Some(rx) = &self.paste_rx {
+            let mut latest_prog = None;
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    PasteEvent::Progress { item_count, done, total, bps } => {
+                        latest_prog = Some((item_count, done, total, bps));
+                    }
+                    PasteEvent::Done { folder_idx, alias, move_mode, overwrite, count, bytes, elapsed, error } => {
+                        finished = Some((folder_idx, alias, move_mode, overwrite, count, bytes, elapsed, error));
+                    }
+                }
+            }
+            if finished.is_none() {
+                if let Some((item_count, done, total, bps)) = latest_prog {
+                    if done == 0 {
+                        self.set_status(format!("正在粘贴 {item_count} 项…"));
+                    } else if total > 0 {
+                        let pct = ((done as f64 / total as f64) * 100.0).min(100.0) as u32;
+                        self.set_status(format!(
+                            "正在粘贴 {item_count} 项 · {pct}% · {}/s",
+                            format_size(bps),
+                        ));
+                    } else {
+                        self.set_status(format!(
+                            "正在粘贴 {item_count} 项 · {} · {}/s",
+                            format_size(done),
+                            format_size(bps),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some((folder_idx, alias, move_mode, overwrite, count, bytes, elapsed, error)) = finished {
+            self.paste_rx = None;
+            if let Some(err) = error {
+                self.set_status(format!("粘贴失败: {err}"));
+                return;
+            }
+            let speed = fmt_speed_suffix(bytes, elapsed);
+            if count > 0 {
+                let msg = match (move_mode, overwrite) {
+                    (true, None) => format!("已移动 {count} 项到 {alias}{speed}"),
+                    (false, None) => format!("已导入 {count} 项到 {alias}{speed}"),
+                    (true, Some(true)) => format!("已覆盖移动 {count} 项{speed}"),
+                    (true, Some(false)) => format!("已重命名移动 {count} 项{speed}"),
+                    (false, Some(true)) => format!("已覆盖导入 {count} 项{speed}"),
+                    (false, Some(false)) => format!("已重命名导入 {count} 项{speed}"),
+                };
+                self.set_status(msg);
                 if move_mode {
-                    self.set_status(format!("已移动 {n} 项到 {alias}"));
                     #[cfg(windows)]
                     win::clear_clipboard();
-                } else {
-                    self.set_status(format!("已导入 {n} 项到 {alias}"));
                 }
-                self.refresh_one(i);
+                self.refresh_one(folder_idx);
             } else {
                 self.set_status(if move_mode {
                     "移动失败：目标目录不可写或文件被占用"
@@ -879,8 +1125,44 @@ impl FilesApp {
                     "导入失败：目标目录不可写或文件被占用"
                 });
             }
+        }
+    }
+
+    /// 将一批外部文件导入/移动到第 `i` 个文件夹的当前目录；若有同名文件则弹出覆盖/重命名提示。
+    fn start_import(&mut self, i: usize, paths: Vec<PathBuf>, move_mode: bool) {
+        let Some(folder) = self.settings.folders.get(i) else { return };
+        let into = PathBuf::from(&folder.current);
+        let conflicts = find_conflicts(&paths, &into);
+        if conflicts.is_empty() {
+            self.spawn_paste(i, PasteSource::Paths(paths), into, move_mode, None);
         } else {
-            self.paste_conflict = Some(PasteConflict { folder_idx: i, paths, into, conflicts, move_mode });
+            self.paste_conflict = Some(PasteConflict {
+                folder_idx: i,
+                source: PasteSource::Paths(paths),
+                into,
+                conflicts,
+                move_mode,
+            });
+            self.pending_open_conflict = true;
+        }
+    }
+
+    /// 导入远程桌面/UU远程等提供的虚拟文件（FileGroupDescriptorW + FileContents）。
+    #[cfg(windows)]
+    fn start_virtual_import(&mut self, i: usize, descs: Vec<win::VirtualFileDesc>) {
+        let Some(folder) = self.settings.folders.get(i) else { return };
+        let into = PathBuf::from(&folder.current);
+        let conflicts = find_virtual_conflicts(&descs, &into);
+        if conflicts.is_empty() {
+            self.spawn_paste(i, PasteSource::Virtual(descs), into, false, None);
+        } else {
+            self.paste_conflict = Some(PasteConflict {
+                folder_idx: i,
+                source: PasteSource::Virtual(descs),
+                into,
+                conflicts,
+                move_mode: false,
+            });
             self.pending_open_conflict = true;
         }
     }
@@ -1024,27 +1306,43 @@ impl FilesApp {
                     self.pending_text = Some(names.join(sep));
                 }
                 MenuAction::Paste => {
+                    if self.paste_rx.is_some() {
+                        self.set_status("正在粘贴中，请稍候");
+                        continue;
+                    }
                     let (clip, cut) = win::clipboard_files();
                     if !clip.is_empty() {
                         let paths: Vec<PathBuf> = clip.into_iter().map(PathBuf::from).collect();
                         self.start_import(self.active_folder, paths, cut);
-                    } else if let Some(folder) = self.settings.folders.get(self.active_folder) {
-                        let into = PathBuf::from(&folder.current);
-                        let alias = folder.alias.clone();
-                        match win::clipboard_save_image(&into) {
-                            Ok(Some(name)) => {
-                                self.set_status(format!("已粘贴图片到 {alias}: {name}"));
-                                self.refresh_one(self.active_folder);
-                            }
-                            Ok(None) => {
-                                self.set_status("剪贴板里没有可粘贴的文件或图片");
+                    } else {
+                        match win::clipboard_virtual_files() {
+                            Ok(Some(vfiles)) => {
+                                self.start_virtual_import(self.active_folder, vfiles);
                             }
                             Err(e) => {
-                                self.set_status(format!("粘贴图片失败: {e}"));
+                                self.set_status(format!("粘贴失败: {e}"));
+                            }
+                            Ok(None) => {
+                                if let Some(folder) = self.settings.folders.get(self.active_folder) {
+                                    let into = PathBuf::from(&folder.current);
+                                    let alias = folder.alias.clone();
+                                    match win::clipboard_save_image(&into) {
+                                        Ok(Some(name)) => {
+                                            self.set_status(format!("已粘贴图片到 {alias}: {name}"));
+                                            self.refresh_one(self.active_folder);
+                                        }
+                                        Ok(None) => {
+                                            self.set_status("剪贴板里没有可粘贴的文件或图片");
+                                        }
+                                        Err(e) => {
+                                            self.set_status(format!("粘贴图片失败: {e}"));
+                                        }
+                                    }
+                                } else {
+                                    self.set_status("剪贴板里没有可粘贴的文件或图片");
+                                }
                             }
                         }
-                    } else {
-                        self.set_status("剪贴板里没有可粘贴的文件或图片");
                     }
                 }
                 MenuAction::Recycle => {
@@ -1673,29 +1971,7 @@ impl FilesApp {
                 ui.close_dialog("paste-conflict");
                 if let Some(c) = self.paste_conflict.take() {
                     if let Some(overwrite) = act {
-                        let n = if c.move_mode {
-                            move_dropped(&c.paths, &c.into, overwrite)
-                        } else {
-                            import_dropped(&c.paths, &c.into, overwrite)
-                        };
-                        if c.move_mode {
-                            self.set_status(if overwrite {
-                                format!("已覆盖移动 {n} 项")
-                            } else {
-                                format!("已重命名移动 {n} 项")
-                            });
-                            if n > 0 {
-                                #[cfg(windows)]
-                                win::clear_clipboard();
-                            }
-                        } else {
-                            self.set_status(if overwrite {
-                                format!("已覆盖导入 {n} 项")
-                            } else {
-                                format!("已重命名导入 {n} 项")
-                            });
-                        }
-                        self.refresh_one(c.folder_idx);
+                        self.spawn_paste(c.folder_idx, c.source, c.into, c.move_mode, Some(overwrite));
                     } else {
                         self.set_status(if c.move_mode { "已取消移动" } else { "已取消导入" });
                     }
@@ -5540,6 +5816,7 @@ impl App for FilesApp {
             return;
         }
         self.poll_update_events();
+        self.poll_paste_events();
         if let Some(staging) = self.pending_apply_update.take() {
             match crate::updater::launch_apply_and_restart(&staging) {
                 Ok(()) => {
